@@ -1,0 +1,385 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import PDFDocument from 'pdfkit';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_MASTER_RESUME_PATH = path.resolve(__dirname, '../config/master_resume.json');
+const DEFAULT_RESUMES_DIR = path.resolve(__dirname, '../data/resumes');
+
+export function loadMasterResume(resumePath = DEFAULT_MASTER_RESUME_PATH) {
+  return JSON.parse(fs.readFileSync(resumePath, 'utf-8'));
+}
+
+function stripHtml(html = '') {
+  return String(html)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenize(text = '') {
+  return String(text)
+    .toLowerCase()
+    .split(/[^a-z0-9.+#-]+/)
+    .filter((w) => w.length >= 2);
+}
+
+/**
+ * Fetch full description for Greenhouse jobs when only list metadata was stored.
+ */
+export async function fetchMissingJobDescription(job, fetchImpl = fetch) {
+  if (job.description && job.description.trim().length >= 40) {
+    return job.description;
+  }
+
+  const ghMatch = String(job.url || '').match(
+    /greenhouse\.io\/([^/]+)\/jobs\/(\d+)/i
+  );
+  if (!ghMatch) return job.description || '';
+
+  const [, boardToken, externalId] = ghMatch;
+  try {
+    const apiUrl = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs/${encodeURIComponent(externalId)}`;
+    const res = await fetchImpl(apiUrl, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return job.description || '';
+    const data = await res.json();
+    return stripHtml(data.content || '').slice(0, 6000);
+  } catch {
+    return job.description || '';
+  }
+}
+
+/**
+ * Deterministically rank and select verified skills, bullets, and projects from master_resume.json.
+ */
+export function selectTailoredContent(masterResume, job) {
+  const jdText = `${job.title || ''} ${job.description || ''}`.toLowerCase();
+  const jdTokens = new Set(tokenize(jdText));
+
+  const matchedSkills = [];
+  const otherSkills = [];
+  for (const skill of masterResume.skills || []) {
+    const normalized = skill.toLowerCase();
+    const isHit =
+      jdText.includes(normalized) ||
+      tokenize(normalized).some((tok) => jdTokens.has(tok));
+    if (isHit) {
+      matchedSkills.push(skill);
+    } else {
+      otherSkills.push(skill);
+    }
+  }
+  const orderedSkills = [...matchedSkills, ...otherSkills].slice(0, 12);
+
+  function scoreBullet(bullet) {
+    const tags = (bullet.tags || []).map((t) => t.toLowerCase());
+    const textTokens = tokenize(bullet.text);
+    let score = 0;
+    for (const tag of tags) {
+      if (jdText.includes(tag)) score += 3;
+    }
+    for (const tok of textTokens) {
+      if (jdTokens.has(tok)) score += 1;
+    }
+    return score;
+  }
+
+  let selectedBulletCount = 0;
+  const tailoredExperience = (masterResume.experience || []).map((exp) => {
+    const ranked = (exp.bullets || [])
+      .map((b, idx) => ({ ...b, idx, _score: scoreBullet(b) }))
+      .sort((a, b) => b._score - a._score || a.idx - b.idx)
+      .slice(0, 3);
+    selectedBulletCount += ranked.length;
+    return { ...exp, bullets: ranked };
+  });
+
+  const tailoredProjects = (masterResume.projects || [])
+    .map((proj, idx) => {
+      const ranked = (proj.bullets || [])
+        .map((b, bIdx) => ({ ...b, bIdx, _score: scoreBullet(b) }))
+        .sort((a, b) => b._score - a._score || a.bIdx - b.bIdx)
+        .slice(0, 2);
+      const totalScore = ranked.reduce((sum, b) => sum + b._score, 0);
+      return { ...proj, bullets: ranked, idx, _score: totalScore };
+    })
+    .sort((a, b) => b._score - a._score || a.idx - b.idx)
+    .slice(0, 2);
+
+  const summary = job.title
+    ? `${masterResume.summary} Targeted for ${job.title} at ${job.company}.`
+    : masterResume.summary;
+
+  const topSkillsNote = matchedSkills.length
+    ? `Highlighted skills: ${matchedSkills.slice(0, 5).join(', ')}`
+    : `Used core skill profile (${orderedSkills.slice(0, 4).join(', ')})`;
+
+  const tailorSummary = `${topSkillsNote}; ranked ${selectedBulletCount} experience bullets for ${job.title}`;
+
+  return {
+    name: masterResume.name,
+    headline: masterResume.headline,
+    email: masterResume.email,
+    phone: masterResume.phone,
+    location: masterResume.location,
+    links: masterResume.links || [],
+    summary,
+    skills: orderedSkills,
+    experience: tailoredExperience,
+    projects: tailoredProjects,
+    education: masterResume.education || [],
+    tailorSummary,
+  };
+}
+
+async function maybeRefineWithOpenAI(tailored, job, fetchImpl = fetch) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) return tailored;
+
+  try {
+    const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+    const prompt = [
+      'You are tailoring a resume summary strictly from verified candidate facts.',
+      'Do NOT invent new skills, companies, numbers, or claims.',
+      `Job Title: ${job.title} at ${job.company}`,
+      `Job Description Excerpt: ${(job.description || '').slice(0, 1500)}`,
+      `Current Candidate Summary: ${tailored.summary}`,
+      `Candidate Top Skills: ${tailored.skills.join(', ')}`,
+      'Return JSON with keys "summary" (2 concise sentences) and "tailorSummary" (1 short sentence describing alignment).',
+    ].join('\n');
+
+    const res = await fetchImpl('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.2,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (!res.ok) return tailored;
+    const data = await res.json();
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) return tailored;
+    const parsed = JSON.parse(content);
+    return {
+      ...tailored,
+      summary: parsed.summary || tailored.summary,
+      tailorSummary: parsed.tailorSummary || tailored.tailorSummary,
+    };
+  } catch {
+    return tailored;
+  }
+}
+
+/**
+ * Render tailored resume content into a clean single-page ATS-friendly PDF.
+ */
+export function renderResumePdf(tailored, outputPath) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: 'LETTER',
+      margins: { top: 42, bottom: 42, left: 48, right: 48 },
+    });
+    const stream = fs.createWriteStream(outputPath);
+
+    stream.on('finish', () => resolve({ outputPath }));
+    stream.on('error', reject);
+    doc.on('error', reject);
+    doc.pipe(stream);
+
+    const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+
+    const sectionHeading = (title) => {
+      doc.moveDown(0.55);
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(10.5)
+        .fillColor('#0f172a')
+        .text(title.toUpperCase());
+      const y = doc.y + 1;
+      doc
+        .moveTo(doc.page.margins.left, y)
+        .lineTo(doc.page.margins.left + pageWidth, y)
+        .lineWidth(0.75)
+        .strokeColor('#cbd5e1')
+        .stroke();
+      doc.moveDown(0.35);
+    };
+
+    // Header
+    doc.font('Helvetica-Bold').fontSize(18).fillColor('#0f172a').text(tailored.name);
+    if (tailored.headline) {
+      doc.font('Helvetica').fontSize(10.5).fillColor('#334155').text(tailored.headline);
+    }
+    const contactParts = [
+      tailored.email,
+      tailored.phone,
+      tailored.location,
+      ...(tailored.links || []),
+    ].filter(Boolean);
+    doc.font('Helvetica').fontSize(9).fillColor('#475569').text(contactParts.join('  •  '));
+
+    // Summary
+    if (tailored.summary) {
+      sectionHeading('Summary');
+      doc.font('Helvetica').fontSize(9.5).fillColor('#1e293b').text(tailored.summary, {
+        lineGap: 2,
+      });
+    }
+
+    // Skills
+    if (tailored.skills?.length) {
+      sectionHeading('Skills');
+      doc
+        .font('Helvetica')
+        .fontSize(9.5)
+        .fillColor('#1e293b')
+        .text(tailored.skills.join('  •  '), { lineGap: 2 });
+    }
+
+    // Experience
+    if (tailored.experience?.length) {
+      sectionHeading('Experience');
+      for (const exp of tailored.experience) {
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(10)
+          .fillColor('#0f172a')
+          .text(`${exp.role} — ${exp.company}`, { continued: true });
+        doc
+          .font('Helvetica')
+          .fontSize(9)
+          .fillColor('#475569')
+          .text(`   (${[exp.period, exp.location].filter(Boolean).join(' • ')})`);
+        for (const bullet of exp.bullets || []) {
+          doc
+            .font('Helvetica')
+            .fontSize(9.3)
+            .fillColor('#1e293b')
+            .text(`•  ${bullet.text}`, { indent: 10, lineGap: 1.5 });
+        }
+        doc.moveDown(0.35);
+      }
+    }
+
+    // Projects
+    if (tailored.projects?.length) {
+      sectionHeading('Projects');
+      for (const proj of tailored.projects) {
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(10)
+          .fillColor('#0f172a')
+          .text(proj.name, { continued: Boolean(proj.tech) });
+        if (proj.tech) {
+          doc.font('Helvetica').fontSize(9).fillColor('#475569').text(`  (${proj.tech})`);
+        }
+        for (const bullet of proj.bullets || []) {
+          doc
+            .font('Helvetica')
+            .fontSize(9.3)
+            .fillColor('#1e293b')
+            .text(`•  ${bullet.text}`, { indent: 10, lineGap: 1.5 });
+        }
+        doc.moveDown(0.3);
+      }
+    }
+
+    // Education
+    if (tailored.education?.length) {
+      sectionHeading('Education');
+      for (const edu of tailored.education) {
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(9.8)
+          .fillColor('#0f172a')
+          .text(`${edu.degree} — ${edu.institution}`, { continued: Boolean(edu.period) });
+        if (edu.period) {
+          doc.font('Helvetica').fontSize(9).fillColor('#475569').text(`  (${edu.period})`);
+        }
+      }
+    }
+
+    doc.end();
+  });
+}
+
+/**
+ * Tailor resume for a job ID, render PDF, and persist path/summary to SQLite.
+ */
+export async function tailorJob(dbApi, jobId, options = {}) {
+  const existing = dbApi.getJobById(jobId);
+  if (!existing) {
+    const err = new Error(`Job ${jobId} not found`);
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+
+  const fetchImpl = options.fetchImpl || fetch;
+  const masterResume =
+    options.masterResume || loadMasterResume(options.masterResumePath);
+  const resumesDir = options.resumesDir || DEFAULT_RESUMES_DIR;
+
+  const fullDescription = await fetchMissingJobDescription(existing, fetchImpl);
+  const jobWithDesc = { ...existing, description: fullDescription };
+
+  let tailored = selectTailoredContent(masterResume, jobWithDesc);
+  if (options.useLlm !== false) {
+    tailored = await maybeRefineWithOpenAI(tailored, jobWithDesc, fetchImpl);
+  }
+
+  const fileName = `resume_${jobId}.pdf`;
+  const outputPath = path.join(resumesDir, fileName);
+  await renderResumePdf(tailored, outputPath);
+
+  const updatedJob = dbApi.setJobResume(jobId, {
+    resumePath: outputPath,
+    tailorSummary: tailored.tailorSummary,
+    description: fullDescription,
+  });
+
+  return {
+    job: updatedJob,
+    resumePath: outputPath,
+    tailorSummary: tailored.tailorSummary,
+  };
+}
+
+/**
+ * Tailor all AWAITING_APPROVAL jobs that do not yet have a generated resume PDF.
+ */
+export async function tailorPendingJobs(dbApi, options = {}) {
+  const pending = dbApi.listUntailoredPendingJobs(options.limit || 15);
+  const results = [];
+  const errors = [];
+
+  for (const job of pending) {
+    try {
+      const tailored = await tailorJob(dbApi, job.id, options);
+      results.push(tailored);
+    } catch (err) {
+      errors.push({ jobId: job.id, message: err.message });
+    }
+  }
+
+  return {
+    processed: pending.length,
+    tailored: results.length,
+    errors,
+    jobs: results.map((r) => r.job),
+  };
+}

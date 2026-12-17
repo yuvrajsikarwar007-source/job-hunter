@@ -1,0 +1,59 @@
+{
+  "filters": {
+    "requireTitleMatch": true,
+    "includeKeywords": [
+      "software",
+      "engineer",
+      "developer",
+      "backend",
+      "full stack",
+      "full-stack",
+      "fullstack",
+      "node",
+      "python",
+      "typescript",
+      "react",
+      "rails"
+    ],
+    "excludeKeywords": ["senior staff", "director", "vp", "principal"],
+    "locations": [
+      "remote",
+      "worldwide",
+      "anywhere",
+      "global",
+      "india",
+      "bangalore",
+      "bengaluru",
+      "hybrid",
+      "usa",
+      "united states",
+      "san francisco",
+      "new york",
+      "seattle"
+    ]
+  },
+  "collectIntervalMinutes": 60,
+  "sources": [
+    {
+      "name": "Remotive Software Dev",
+      "type": "remotive",
+      "url": "https://remotive.com/api/remote-jobs?category=software-dev&limit=30",
+      "maxNew": 15,
+      "enabled": true
+    },
+    {
+      "name": "Greenhouse (Stripe)",
+      "type": "greenhouse",
+      "boardToken": "stripe",
+      "maxNew": 15,
+      "enabled": true
+    },
+    {
+      "name": "Lever Example (Netflix)",
+      "type": "lever",
+      "site": "netflix",
+      "maxNew": 15,
+      "enabled": false
+    }
+  ]
+}

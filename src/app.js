@@ -1,0 +1,382 @@
+import express from 'express';
+import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JOB_STATUS } from './db.js';
+import { collectJobs } from './collector.js';
+import { tailorJob, tailorPendingJobs } from './tailor.js';
+import { createTelegramClient } from './telegram.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '../public');
+
+function parseId(raw) {
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function handleTransitionError(err, res) {
+  if (err.code === 'NOT_FOUND') {
+    return res.status(404).json({ error: err.message });
+  }
+  if (err.code === 'INVALID_TRANSITION') {
+    return res.status(409).json({ error: err.message });
+  }
+  return res.status(500).json({ error: err.message });
+}
+
+/**
+ * Create the Express application wired to the SQLite state machine and collector.
+ */
+export function createApp(dbApi, options = {}) {
+  const app = express();
+  const notifier = options.notifier || new EventEmitter();
+  const telegram = options.telegram || createTelegramClient();
+  const emitNotification = (notification) => {
+    if (notification) notifier.emit('notify', notification);
+  };
+  const runCollect =
+    options.collectFn ||
+    (() =>
+      collectJobs(dbApi, {
+        ...(options.collectorOptions || {}),
+        onNotify: emitNotification,
+      }));
+
+  app.use(express.json());
+  app.use(express.static(PUBLIC_DIR));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, stats: dbApi.getStats() });
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+
+    if (status && !Object.values(JOB_STATUS).includes(status)) {
+      return res.status(400).json({ error: `Unknown status: ${status}` });
+    }
+
+    const jobs = dbApi.listJobs({ status, search, limit, offset });
+    const stats = dbApi.getStats();
+    res.json({ jobs, stats });
+  });
+
+  app.get('/api/jobs/:id', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    const job = dbApi.getJobById(id);
+    if (!job) return res.status(404).json({ error: `Job ${id} not found` });
+
+    res.json({ job });
+  });
+
+  app.post('/api/jobs', (req, res) => {
+    const { url, company, title, location = '', description = '', matchScore = null } = req.body || {};
+    if (!url || !company || !title) {
+      return res.status(400).json({ error: 'url, company, and title are required' });
+    }
+
+    const created = dbApi.insertJob({
+      url: String(url).trim(),
+      source: 'Manual',
+      company: String(company).trim(),
+      title: String(title).trim(),
+      location: String(location).trim(),
+      description: String(description).trim(),
+      matchScore: matchScore !== null ? Number(matchScore) : null,
+      status: JOB_STATUS.AWAITING_APPROVAL,
+    });
+
+    if (!created.inserted) {
+      return res.status(409).json({ error: 'A job with this URL already exists' });
+    }
+
+    res.status(201).json({ job: dbApi.getJobById(created.id) });
+  });
+
+  app.post('/api/collect', async (_req, res) => {
+    try {
+      const summary = await runCollect();
+      res.json({ summary, stats: dbApi.getStats() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/jobs/:id/approve', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const job = dbApi.transitionJob(id, JOB_STATUS.APPROVED, {
+        note: req.body?.note || 'Approved by user',
+      });
+      res.json({ job, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/jobs/:id/skip', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const job = dbApi.transitionJob(id, JOB_STATUS.SKIPPED, {
+        note: req.body?.note || 'Skipped by user',
+      });
+      res.json({ job, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/jobs/:id/reopen', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const job = dbApi.transitionJob(id, JOB_STATUS.AWAITING_APPROVAL, {
+        note: 'Reopened for approval',
+      });
+      res.json({ job, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/jobs/:id/pause', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    const issueNote = String(req.body?.issueNote || '').trim();
+    if (!issueNote) {
+      return res.status(400).json({ error: 'issueNote is required when pausing' });
+    }
+
+    try {
+      const job = dbApi.transitionJob(id, JOB_STATUS.PAUSED_ON_ISSUE, {
+        issueNote,
+        screenshotPath: req.body?.screenshotPath || null,
+        note: issueNote,
+      });
+      const notification = dbApi.createNotification({
+        type: 'PAUSED_ON_ISSUE',
+        title: `Action needed: ${job.title}`,
+        message: `${job.company} — ${issueNote}`,
+        jobId: job.id,
+      });
+      emitNotification(notification);
+      telegram.sendIssueAlert(job).catch(() => {});
+      res.json({ job, notification, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/jobs/:id/resume', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    const userResolution = String(req.body?.userResolution || '').trim();
+    if (!userResolution) {
+      return res.status(400).json({ error: 'userResolution is required to resume' });
+    }
+
+    try {
+      let savedQa = null;
+      if (req.body?.saveToQa && req.body?.questionPattern) {
+        savedQa = dbApi.upsertQa(String(req.body.questionPattern), userResolution);
+      }
+
+      const job = dbApi.transitionJob(id, JOB_STATUS.READY_TO_RESUME, {
+        userResolution,
+        note: `Resolved: ${userResolution}`,
+      });
+      res.json({ job, savedQa, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/jobs/:id/submitted', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const job = dbApi.transitionJob(id, JOB_STATUS.SUBMITTED, {
+        note: req.body?.note || 'Application submitted',
+      });
+      res.json({ job, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.get('/api/telegram/status', (_req, res) => {
+    res.json({ configured: telegram.isConfigured() });
+  });
+
+  app.post('/api/jobs/:id/tailor', async (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const result = await tailorJob(dbApi, id, options.tailorOptions);
+      let telegramResult = { sent: false, reason: 'Telegram not configured' };
+
+      if (telegram.isConfigured() && req.body?.sendToTelegram !== false) {
+        telegramResult = await telegram.sendJobForApproval(result.job);
+      }
+
+      const notification = dbApi.createNotification({
+        type: 'RESUME_TAILORED',
+        title: `Tailored PDF ready: ${result.job.title}`,
+        message: result.tailorSummary,
+        jobId: result.job.id,
+      });
+      emitNotification(notification);
+
+      res.json({ ...result, telegram: telegramResult, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/tailor-pending', async (req, res) => {
+    try {
+      const summary = await tailorPendingJobs(dbApi, options.tailorOptions);
+      let telegramSent = 0;
+
+      if (telegram.isConfigured() && req.body?.sendToTelegram !== false) {
+        for (const job of summary.jobs) {
+          const sent = await telegram.sendJobForApproval(job);
+          if (sent.sent) telegramSent += 1;
+        }
+      }
+
+      if (summary.tailored > 0) {
+        const notification = dbApi.createNotification({
+          type: 'RESUMES_TAILORED',
+          title: `Tailored ${summary.tailored} resume PDF${summary.tailored === 1 ? '' : 's'}`,
+          message: telegramSent
+            ? `Sent ${telegramSent} to Telegram for Approve / Skip`
+            : 'Ready to preview and approve in the dashboard',
+          jobId: summary.jobs[0]?.id ?? null,
+        });
+        emitNotification(notification);
+      }
+
+      res.json({ summary, telegramSent, stats: dbApi.getStats() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/jobs/:id/send-telegram', async (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    if (!telegram.isConfigured()) {
+      return res.status(400).json({
+        error: 'Telegram is not configured. Copy .env.example to .env and set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.',
+      });
+    }
+
+    const job = dbApi.getJobById(id);
+    if (!job) return res.status(404).json({ error: `Job ${id} not found` });
+
+    try {
+      const result = await telegram.sendJobForApproval(job);
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/jobs/:id/resume', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    const job = dbApi.getJobById(id);
+    if (!job) return res.status(404).json({ error: `Job ${id} not found` });
+    if (!job.resume_path || !fs.existsSync(job.resume_path)) {
+      return res.status(404).json({ error: 'Tailored PDF not generated yet for this job' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${path.basename(job.resume_path)}"`
+    );
+    fs.createReadStream(job.resume_path).pipe(res);
+  });
+
+  app.get('/api/qa', (_req, res) => {
+    res.json({ items: dbApi.listQa() });
+  });
+
+  app.post('/api/qa', (req, res) => {
+    const { questionPattern, answer } = req.body || {};
+    if (!questionPattern || !answer) {
+      return res.status(400).json({ error: 'questionPattern and answer are required' });
+    }
+    const item = dbApi.upsertQa(String(questionPattern), String(answer));
+    res.status(201).json({ item });
+  });
+
+  app.get('/api/notifications', (req, res) => {
+    const unreadOnly = req.query.unread === 'true';
+    res.json(dbApi.listNotifications({ unreadOnly }));
+  });
+
+  app.post('/api/notifications/read-all', (_req, res) => {
+    res.json(dbApi.markAllNotificationsRead());
+  });
+
+  app.post('/api/notifications/:id/read', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid notification id' });
+    const item = dbApi.markNotificationRead(id);
+    if (!item) return res.status(404).json({ error: 'Notification not found' });
+    res.json({ item, ...dbApi.listNotifications() });
+  });
+
+  app.get('/api/notifications/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const send = (event, data) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    send('connected', dbApi.listNotifications());
+
+    const onNotify = (notification) => {
+      send('notification', {
+        notification,
+        ...dbApi.listNotifications(),
+      });
+    };
+
+    const heartbeat = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 25000);
+
+    notifier.on('notify', onNotify);
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      notifier.off('notify', onNotify);
+    });
+  });
+
+  return app;
+}

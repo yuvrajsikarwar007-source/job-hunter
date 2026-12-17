@@ -1,0 +1,97 @@
+{
+  "name": "Your Full Name",
+  "headline": "Software Engineer | Backend & Full-Stack",
+  "email": "you@example.com",
+  "phone": "+1 (555) 123-4567",
+  "location": "Remote / Bengaluru",
+  "links": [
+    "github.com/yourhandle",
+    "linkedin.com/in/yourhandle"
+  ],
+  "summary": "Software engineer experienced in building scalable backend APIs, full-stack web applications, and automated data workflows.",
+  "skills": [
+    "Node.js",
+    "Express",
+    "TypeScript",
+    "JavaScript",
+    "Python",
+    "React",
+    "PostgreSQL",
+    "SQLite",
+    "REST APIs",
+    "Docker",
+    "Git",
+    "Playwright"
+  ],
+  "experience": [
+    {
+      "company": "Example Tech Corp",
+      "role": "Software Engineer",
+      "period": "2023 - Present",
+      "location": "Remote",
+      "bullets": [
+        {
+          "text": "Designed and maintained Node.js and Express REST APIs serving 50k+ daily requests with 99.9% uptime.",
+          "tags": ["node", "express", "backend", "api", "software", "engineer"]
+        },
+        {
+          "text": "Built full-stack React and TypeScript dashboards with real-time Server-Sent Events and SQLite/PostgreSQL persistence.",
+          "tags": ["react", "typescript", "full-stack", "fullstack", "full stack", "frontend", "sql"]
+        },
+        {
+          "text": "Automated internal data pipelines and browser QA workflows in Python and Playwright, cutting manual effort by 60%.",
+          "tags": ["python", "automation", "playwright", "data", "backend"]
+        },
+        {
+          "text": "Optimized database queries and indexing in PostgreSQL, reducing p95 endpoint latency from 420ms to 95ms.",
+          "tags": ["postgresql", "sql", "performance", "backend", "database"]
+        }
+      ]
+    },
+    {
+      "company": "Startup Labs",
+      "role": "Junior Full-Stack Developer",
+      "period": "2021 - 2023",
+      "location": "Bengaluru",
+      "bullets": [
+        {
+          "text": "Implemented customer onboarding workflows, authentication, and Stripe webhook handlers in Node.js.",
+          "tags": ["node", "stripe", "payments", "backend", "developer", "api"]
+        },
+        {
+          "text": "Collaborated with product designers to ship responsive UI components and automated integration tests.",
+          "tags": ["react", "javascript", "testing", "frontend", "developer"]
+        }
+      ]
+    }
+  ],
+  "projects": [
+    {
+      "name": "Job Hunter Control Center",
+      "tech": "Node.js, Express, SQLite, SSE",
+      "bullets": [
+        {
+          "text": "Built an event-driven job discovery, resume tailoring, and human-in-the-loop approval pipeline with pause/resume checkpoints.",
+          "tags": ["node", "express", "sqlite", "automation", "backend", "full-stack"]
+        }
+      ]
+    },
+    {
+      "name": "Lane Line Detection Pipeline",
+      "tech": "Python, OpenCV",
+      "bullets": [
+        {
+          "text": "Developed real-time computer vision lane detection with interactive GUI parameter tuning across test video feeds.",
+          "tags": ["python", "ai", "ml", "vision", "software"]
+        }
+      ]
+    }
+  ],
+  "education": [
+    {
+      "institution": "Your University",
+      "degree": "B.Tech / B.S. in Computer Science",
+      "period": "2017 - 2021"
+    }
+  ]
+}

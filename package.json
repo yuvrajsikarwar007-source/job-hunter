@@ -1,0 +1,18 @@
+{
+  "name": "job-hunter",
+  "version": "0.1.0",
+  "description": "Week 1: Job collector, SQLite state machine, and Express approval dashboard",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --env-file-if-exists=.env --watch src/server.js",
+    "collect": "node --env-file-if-exists=.env src/run-collect.js",
+    "tailor": "node --env-file-if-exists=.env src/run-tailor.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "pdfkit": "^0.21.0"
+  }
+}

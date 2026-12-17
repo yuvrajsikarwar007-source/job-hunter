@@ -1,0 +1,8 @@
+node_modules/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/resumes/*.pdf
+data/screenshots/*
+.env
+.DS_Store

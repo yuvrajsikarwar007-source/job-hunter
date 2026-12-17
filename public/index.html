@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Hunter — Control Center</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #273449;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 18px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(30, 41, 59, 0.8);
+      position: sticky;
+      top: 0;
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .subtitle { color: var(--muted); font-size: 0.85rem; }
+    main { max-width: 1120px; margin: 0 auto; padding: 24px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.875rem;
+      font-weight: 500;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #082f49; border-color: var(--accent); font-weight: 600; }
+    button.approve { background: rgba(34, 197, 94, 0.16); color: #86efac; border-color: rgba(34, 197, 94, 0.45); }
+    button.warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border-color: rgba(245, 158, 11, 0.45); }
+    button.danger { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
+    .notif-wrap { position: relative; }
+    .bell-badge {
+      background: var(--red);
+      color: #fff;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      margin-left: 6px;
+    }
+    .notif-panel {
+      position: absolute;
+      right: 0;
+      top: calc(100% + 8px);
+      width: 360px;
+      max-width: 90vw;
+      max-height: 420px;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+      padding: 12px;
+      display: none;
+      z-index: 30;
+    }
+    .notif-panel.open { display: block; }
+    .notif-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .notif-item {
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .notif-item.unread { border-color: var(--accent); background: rgba(56, 189, 248, 0.09); }
+    .notif-item.urgent { border-color: var(--amber); background: rgba(245, 158, 11, 0.12); }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .tab {
+      text-align: left;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .tab.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.1); }
+    .tab .count { font-size: 1.35rem; font-weight: 700; display: block; }
+    .tab .label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    input, textarea {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+    }
+    input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    .search { flex: 1; min-width: 220px; }
+    .toast {
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      display: none;
+    }
+    .toast.urgent {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.55);
+    }
+    .jobs-list { display: grid; gap: 12px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card.paused { border-color: var(--amber); background: rgba(245, 158, 11, 0.06); }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .job-title { font-size: 1.05rem; font-weight: 600; margin: 0; }
+    .meta { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .badges { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .badge {
+      font-size: 0.75rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .badge.AWAITING_APPROVAL { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.5); }
+    .badge.APPROVED { color: #86efac; border-color: rgba(34, 197, 94, 0.5); }
+    .badge.PAUSED_ON_ISSUE { color: #fcd34d; border-color: rgba(245, 158, 11, 0.6); }
+    .badge.READY_TO_RESUME { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.5); }
+    .badge.SUBMITTED { color: #4ade80; border-color: rgba(34, 197, 94, 0.6); }
+    .badge.SKIPPED { color: #94a3b8; }
+    .issue-box {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+    }
+    .card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    dialog {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 680px;
+      width: 92vw;
+      padding: 20px;
+    }
+    dialog::backdrop { background: rgba(2, 6, 23, 0.75); }
+    .form-grid { display: grid; gap: 10px; margin-top: 10px; }
+    .event-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Job Hunter — Control Center</h1>
+      <div class="subtitle">Week 2: Discovery, Tailored Resume PDFs, Telegram &amp; Dashboard Approvals</div>
+    </div>
+    <div class="actions">
+      <span id="telegramBadge" class="badge">Telegram: Checking...</span>
+      <button id="desktopNotifBtn">Enable Desktop Alerts</button>
+      <div class="notif-wrap">
+        <button id="notifBtn">Notifications <span id="notifBadge" class="bell-badge" style="display:none">0</span></button>
+        <div id="notifPanel" class="notif-panel">
+          <div class="notif-header">
+            <strong>Notifications</strong>
+            <button id="markAllReadBtn" style="padding:4px 8px;font-size:0.75rem">Mark all read</button>
+          </div>
+          <div id="notifList"><div class="meta">No notifications yet.</div></div>
+        </div>
+      </div>
+      <button id="addJobBtn">+ Add Job URL</button>
+      <button id="tailorPendingBtn">Tailor Pending PDFs</button>
+      <button id="collectBtn" class="primary">Collect Jobs Now</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="toast" class="toast"></div>
+
+    <section id="tabs" class="tabs"></section>
+
+    <div class="toolbar">
+      <input id="searchInput" class="search" type="search" placeholder="Search by role, company, or location..." />
+      <button id="refreshBtn">Refresh</button>
+    </div>
+
+    <section id="jobsList" class="jobs-list"></section>
+  </main>
+
+  <dialog id="addDialog">
+    <h3 style="margin-top:0">Add Job Manually</h3>
+    <form id="addForm" class="form-grid">
+      <input name="title" placeholder="Job Title (e.g. Backend Engineer)" required />
+      <input name="company" placeholder="Company" required />
+      <input name="url" type="url" placeholder="https://..." required />
+      <input name="location" placeholder="Location (e.g. Remote)" />
+      <textarea name="description" rows="4" placeholder="Job description (optional)"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" onclick="document.getElementById('addDialog').close()">Cancel</button>
+        <button type="submit" class="primary">Save Job</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detailDialog">
+    <div id="detailContent"></div>
+  </dialog>
+
+  <script>
+    const STATUS_TABS = [
+      { key: '', label: 'All' },
+      { key: 'AWAITING_APPROVAL', label: 'Needs Approval' },
+      { key: 'PAUSED_ON_ISSUE', label: 'Paused (Needs You)' },
+      { key: 'APPROVED', label: 'Approved' },
+      { key: 'READY_TO_RESUME', label: 'Ready to Resume' },
+      { key: 'SUBMITTED', label: 'Submitted' },
+      { key: 'SKIPPED', label: 'Skipped' },
+    ];
+
+    let activeStatus = '';
+    let searchQuery = '';
+
+    function showToast(msg, urgent = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = urgent ? 'toast urgent' : 'toast';
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 5500);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Request failed');
+      return data;
+    }
+
+    function escapeHtml(str = '') {
+      return String(str)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;');
+    }
+
+    function renderNotifications(data) {
+      const badge = document.getElementById('notifBadge');
+      const list = document.getElementById('notifList');
+      const count = data.unreadCount || 0;
+      badge.textContent = String(count);
+      badge.style.display = count > 0 ? 'inline-block' : 'none';
+      document.title = count > 0 ? `(${count}) Job Hunter — Control Center` : 'Job Hunter — Control Center';
+
+      if (!data.items || !data.items.length) {
+        list.innerHTML = '<div class="meta">No notifications yet.</div>';
+        return;
+      }
+
+      list.innerHTML = data.items.map((n) => {
+        const cls = [
+          'notif-item',
+          n.is_read ? '' : 'unread',
+          n.type === 'PAUSED_ON_ISSUE' ? 'urgent' : '',
+        ].filter(Boolean).join(' ');
+        return `
+          <div class="${cls}" onclick="handleNotificationClick(${n.id}, ${n.job_id || 'null'})">
+            <div style="font-weight:600;font-size:0.86rem">${escapeHtml(n.title)}</div>
+            <div class="meta" style="margin-top:2px">${escapeHtml(n.message)}</div>
+            <div class="meta" style="font-size:0.74rem;margin-top:4px">${escapeHtml(n.created_at)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function loadNotifications() {
+      const data = await api('/api/notifications');
+      renderNotifications(data);
+    }
+
+    window.handleNotificationClick = async (id, jobId) => {
+      const data = await api(`/api/notifications/${id}/read`, { method: 'POST', body: '{}' });
+      renderNotifications(data);
+      if (jobId) {
+        document.getElementById('notifPanel').classList.remove('open');
+        await openDetail(jobId);
+      }
+    };
+
+    function renderTabs(stats) {
+      const container = document.getElementById('tabs');
+      container.innerHTML = STATUS_TABS.map((t) => {
+        const count = t.key === '' ? stats.total : (stats.byStatus[t.key] || 0);
+        const cls = t.key === activeStatus ? 'tab active' : 'tab';
+        return `
+          <button class="${cls}" onclick="setStatus('${t.key}')">
+            <span class="count">${count}</span>
+            <span class="label">${t.label}</span>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function renderJobs(jobs) {
+      const container = document.getElementById('jobsList');
+      if (!jobs.length) {
+        container.innerHTML = `<div class="card"><div class="meta">No jobs in this view. Click <strong>Collect Jobs Now</strong> or <strong>+ Add Job URL</strong>.</div></div>`;
+        return;
+      }
+
+      container.innerHTML = jobs.map((job) => {
+        const isPaused = job.status === 'PAUSED_ON_ISSUE';
+        const score = job.match_score !== null ? `<span class="badge">Match ${job.match_score}%</span>` : '';
+
+        let buttons = `<button onclick="openDetail(${job.id})">Details</button>`;
+        buttons += `<button onclick="tailorOne(${job.id})">${job.resume_path ? 'Re-tailor PDF' : 'Tailor PDF'}</button>`;
+        if (job.resume_path) {
+          buttons += `<a href="/api/jobs/${job.id}/resume" target="_blank" rel="noreferrer"><button type="button">View PDF</button></a>`;
+          buttons += `<button onclick="sendTelegram(${job.id})">Send to Telegram</button>`;
+        }
+        if (job.status === 'AWAITING_APPROVAL') {
+          buttons += `
+            <button class="approve" onclick="act(${job.id}, 'approve')">Approve</button>
+            <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
+          `;
+        } else if (job.status === 'APPROVED' || job.status === 'READY_TO_RESUME') {
+          buttons += `
+            <button class="warn" onclick="pauseJob(${job.id})">Simulate Pause</button>
+            <button class="approve" onclick="act(${job.id}, 'submitted')">Mark Submitted</button>
+            <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
+          `;
+        } else if (job.status === 'PAUSED_ON_ISSUE') {
+          buttons += `
+            <button class="primary" onclick="resumeJob(${job.id})">Resolve &amp; Resume</button>
+            <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
+          `;
+        } else if (job.status === 'SKIPPED') {
+          buttons += `<button onclick="act(${job.id}, 'reopen')">Reopen</button>`;
+        }
+
+        return `
+          <article class="card ${isPaused ? 'paused' : ''}">
+            <div class="card-top">
+              <div>
+                <h2 class="job-title">${escapeHtml(job.title)}</h2>
+                <div class="meta">${escapeHtml(job.company)} • ${escapeHtml(job.location || 'Unspecified')} • via ${escapeHtml(job.source)}</div>
+              </div>
+              <div class="badges">
+                ${score}
+                <span class="badge ${job.status}">${job.status}</span>
+              </div>
+            </div>
+            ${job.tailor_summary ? `<div class="meta" style="color:#bae6fd"><strong>Tailored PDF:</strong> ${escapeHtml(job.tailor_summary)}</div>` : ''}
+            ${job.issue_note ? `<div class="issue-box"><strong>Paused issue:</strong> ${escapeHtml(job.issue_note)}</div>` : ''}
+            ${job.user_resolution ? `<div class="meta"><strong>Resolution:</strong> ${escapeHtml(job.user_resolution)}</div>` : ''}
+            <div class="card-actions">
+              <a href="${escapeHtml(job.url)}" target="_blank" rel="noreferrer">Open Listing ↗</a>
+              ${buttons}
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    async function loadJobs() {
+      const params = new URLSearchParams();
+      if (activeStatus) params.set('status', activeStatus);
+      if (searchQuery) params.set('search', searchQuery);
+      const data = await api(`/api/jobs?${params.toString()}`);
+      renderTabs(data.stats);
+      renderJobs(data.jobs);
+    }
+
+    window.setStatus = (status) => {
+      activeStatus = status;
+      loadJobs();
+    };
+
+    window.act = async (id, action) => {
+      try {
+        await api(`/api/jobs/${id}/${action}`, { method: 'POST', body: '{}' });
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    window.pauseJob = async (id) => {
+      const issueNote = prompt('Describe the blocker (e.g. "Unknown question: Expected salary?" or "Login required"):');
+      if (!issueNote) return;
+      try {
+        await api(`/api/jobs/${id}/pause`, {
+          method: 'POST',
+          body: JSON.stringify({ issueNote }),
+        });
+        showToast('Job paused — not canceled!', true);
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    window.resumeJob = async (id) => {
+      const userResolution = prompt('Enter your answer or confirmation (e.g. "$120k" or "Completed login in browser"):');
+      if (!userResolution) return;
+      const questionPattern = prompt('Optional: save to Q&A memory under question key (leave blank to skip):');
+      try {
+        await api(`/api/jobs/${id}/resume`, {
+          method: 'POST',
+          body: JSON.stringify({
+            userResolution,
+            saveToQa: Boolean(questionPattern && questionPattern.trim()),
+            questionPattern: questionPattern ? questionPattern.trim() : '',
+          }),
+        });
+        showToast('Job marked READY_TO_RESUME');
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    window.openDetail = async (id) => {
+      const { job } = await api(`/api/jobs/${id}`);
+      const dialog = document.getElementById('detailDialog');
+      const eventsHtml = (job.events || [])
+        .map((e) => `<li><strong>${escapeHtml(e.to_status)}</strong> (${escapeHtml(e.created_at)}) — ${escapeHtml(e.note || '')}</li>`)
+        .join('');
+      document.getElementById('detailContent').innerHTML = `
+        <h3 style="margin-top:0">${escapeHtml(job.title)} — ${escapeHtml(job.company)}</h3>
+        <div class="meta">${escapeHtml(job.location)} • Status: ${escapeHtml(job.status)}</div>
+        <p style="white-space:pre-wrap;max-height:240px;overflow:auto;font-size:0.88rem;color:#cbd5e1">${escapeHtml(job.description || 'No description stored.')}</p>
+        <h4>History</h4>
+        <ul class="event-list">${eventsHtml}</ul>
+        <div style="display:flex;justify-content:flex-end;margin-top:14px">
+          <button onclick="document.getElementById('detailDialog').close()">Close</button>
+        </div>
+      `;
+      dialog.showModal();
+    };
+
+    function sendDesktopNotification(notification) {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(notification.title, { body: notification.message });
+      }
+    }
+
+    function updateDesktopBtnLabel() {
+      const btn = document.getElementById('desktopNotifBtn');
+      if (!('Notification' in window)) {
+        btn.style.display = 'none';
+        return;
+      }
+      if (Notification.permission === 'granted') {
+        btn.textContent = 'Desktop Alerts: On';
+      } else if (Notification.permission === 'denied') {
+        btn.textContent = 'Desktop Alerts: Blocked';
+      } else {
+        btn.textContent = 'Enable Desktop Alerts';
+      }
+    }
+
+    document.getElementById('desktopNotifBtn').addEventListener('click', async () => {
+      if (!('Notification' in window)) return;
+      await Notification.requestPermission();
+      updateDesktopBtnLabel();
+    });
+
+    document.getElementById('notifBtn').addEventListener('click', () => {
+      document.getElementById('notifPanel').classList.toggle('open');
+    });
+
+    document.getElementById('markAllReadBtn').addEventListener('click', async () => {
+      const data = await api('/api/notifications/read-all', { method: 'POST', body: '{}' });
+      renderNotifications(data);
+    });
+
+    window.tailorOne = async (id) => {
+      try {
+        showToast('Generating tailored PDF...');
+        const data = await api(`/api/jobs/${id}/tailor`, { method: 'POST', body: '{}' });
+        const tgNote = data.telegram?.sent ? ' and sent to Telegram!' : '!';
+        showToast(`Tailored PDF ready${tgNote}`);
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    window.sendTelegram = async (id) => {
+      try {
+        await api(`/api/jobs/${id}/send-telegram`, { method: 'POST', body: '{}' });
+        showToast('Sent tailored PDF to Telegram for Approve / Skip.');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    async function loadTelegramStatus() {
+      try {
+        const data = await api('/api/telegram/status');
+        const badge = document.getElementById('telegramBadge');
+        if (data.configured) {
+          badge.textContent = 'Telegram: Connected';
+          badge.style.color = '#86efac';
+          badge.style.borderColor = 'rgba(34, 197, 94, 0.5)';
+        } else {
+          badge.textContent = 'Telegram: Set .env';
+          badge.title = 'Copy .env.example to .env and add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID';
+        }
+      } catch {}
+    }
+
+    document.getElementById('tailorPendingBtn').addEventListener('click', async () => {
+      try {
+        showToast('Tailoring PDFs for pending jobs...');
+        const { summary, telegramSent } = await api('/api/tailor-pending', { method: 'POST', body: '{}' });
+        const tgInfo = telegramSent ? ` (${telegramSent} sent to Telegram)` : '';
+        showToast(`Tailored ${summary.tailored}/${summary.processed} PDFs${tgInfo}.`);
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('collectBtn').addEventListener('click', async () => {
+      try {
+        showToast('Collecting jobs from enabled sources...');
+        const { summary } = await api('/api/collect', { method: 'POST' });
+        showToast(`Fetched ${summary.fetched}, matched ${summary.matched}, added ${summary.inserted} new (${summary.duplicates} duplicates).`);
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('refreshBtn').addEventListener('click', () => {
+      loadJobs();
+      loadNotifications();
+    });
+
+    document.getElementById('searchInput').addEventListener('input', (e) => {
+      searchQuery = e.target.value;
+      loadJobs();
+    });
+
+    document.getElementById('addJobBtn').addEventListener('click', () => {
+      document.getElementById('addDialog').showModal();
+    });
+
+    document.getElementById('addForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const formData = new FormData(e.target);
+      try {
+        await api('/api/jobs', {
+          method: 'POST',
+          body: JSON.stringify(Object.fromEntries(formData.entries())),
+        });
+        e.target.reset();
+        document.getElementById('addDialog').close();
+        showToast('Job added to Needs Approval.');
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    const stream = new EventSource('/api/notifications/stream');
+    stream.addEventListener('connected', (event) => {
+      renderNotifications(JSON.parse(event.data));
+    });
+    stream.addEventListener('notification', (event) => {
+      const payload = JSON.parse(event.data);
+      renderNotifications(payload);
+      const n = payload.notification;
+      if (n) {
+        showToast(`${n.title}: ${n.message}`, n.type === 'PAUSED_ON_ISSUE');
+        sendDesktopNotification(n);
+      }
+      loadJobs();
+    });
+
+    updateDesktopBtnLabel();
+    loadTelegramStatus();
+    loadJobs();
+    loadNotifications();
+  </script>
+</body>
+</html>
