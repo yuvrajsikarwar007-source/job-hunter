@@ -4,5 +4,6 @@ data/*.db-wal
 data/*.db-shm
 data/resumes/*.pdf
 data/screenshots/*
+data/browser-profile/
 .env
 .DS_Store

@@ -9,10 +9,12 @@
     "dev": "node --env-file-if-exists=.env --watch src/server.js",
     "collect": "node --env-file-if-exists=.env src/run-collect.js",
     "tailor": "node --env-file-if-exists=.env src/run-tailor.js",
+    "apply": "node --env-file-if-exists=.env src/run-apply.js",
     "test": "node --test"
   },
   "dependencies": {
     "express": "^5.1.0",
-    "pdfkit": "^0.21.0"
+    "pdfkit": "^0.21.0",
+    "playwright-core": "^1.66.1"
   }
 }

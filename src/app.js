@@ -7,9 +7,11 @@ import { JOB_STATUS } from './db.js';
 import { collectJobs } from './collector.js';
 import { tailorJob, tailorPendingJobs } from './tailor.js';
 import { createTelegramClient } from './telegram.js';
+import { applyToJob, runApprovedQueue } from './applier.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const DEFAULT_SCREENSHOTS_DIR = path.resolve(__dirname, '../data/screenshots');
 
 function parseId(raw) {
   const id = Number(raw);
@@ -46,6 +48,8 @@ export function createApp(dbApi, options = {}) {
 
   app.use(express.json());
   app.use(express.static(PUBLIC_DIR));
+  const screenshotsDir = options.applierOptions?.screenshotsDir || DEFAULT_SCREENSHOTS_DIR;
+  app.use('/screenshots', express.static(screenshotsDir));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, stats: dbApi.getStats() });
@@ -320,6 +324,46 @@ export function createApp(dbApi, options = {}) {
 
   app.get('/api/qa', (_req, res) => {
     res.json({ items: dbApi.listQa() });
+  });
+
+  const handleApplyNotify = ({ job, notification }) => {
+    emitNotification(notification);
+    if (job?.status === JOB_STATUS.PAUSED_ON_ISSUE && telegram.isConfigured()) {
+      telegram.sendIssueAlert(job).catch(() => {});
+    }
+  };
+
+  app.post('/api/jobs/:id/apply', async (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid job id' });
+
+    try {
+      const dryRun = req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : true;
+      const result = await applyToJob(dbApi, id, {
+        ...(options.applierOptions || {}),
+        dryRun,
+        onNotify: handleApplyNotify,
+      });
+      res.json({ result, stats: dbApi.getStats() });
+    } catch (err) {
+      handleTransitionError(err, res);
+    }
+  });
+
+  app.post('/api/apply-approved', async (req, res) => {
+    try {
+      const dryRun = req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : true;
+      const limit = Math.min(20, Math.max(1, Number(req.body?.limit) || 5));
+      const summary = await runApprovedQueue(dbApi, {
+        ...(options.applierOptions || {}),
+        dryRun,
+        limit,
+        onNotify: handleApplyNotify,
+      });
+      res.json({ summary, stats: dbApi.getStats() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   app.post('/api/qa', (req, res) => {

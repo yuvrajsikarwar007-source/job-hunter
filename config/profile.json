@@ -1,0 +1,16 @@
+{
+  "firstName": "Your",
+  "lastName": "Name",
+  "fullName": "Your Full Name",
+  "email": "you@example.com",
+  "phone": "+1 (555) 123-4567",
+  "location": "Remote",
+  "linkedin": "https://linkedin.com/in/yourhandle",
+  "github": "https://github.com/yourhandle",
+  "portfolio": "https://yourportfolio.example.com",
+  "workAuthorization": "Yes",
+  "requireSponsorship": "No",
+  "noticePeriod": "30 days",
+  "expectedSalary": "",
+  "yearsOfExperience": "3"
+}

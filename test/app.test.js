@@ -7,6 +7,8 @@ import { createDatabase, JOB_STATUS } from '../src/db.js';
 import { collectJobs, evaluateJob } from '../src/collector.js';
 import { createApp } from '../src/app.js';
 import { createTelegramClient } from '../src/telegram.js';
+import { resolveFieldValue, resolveChromePath } from '../src/applier.js';
+import http from 'node:http';
 
 function startTestServer(dbApi, options = {}) {
   const app = createApp(dbApi, options);
@@ -272,5 +274,228 @@ test('Week 2: tailor endpoint generates valid PDF, serves it, and Telegram Appro
     await server.close();
     dbApi.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Week 3: resolveFieldValue matches profile fields and qa_memory', () => {
+  const dbApi = createDatabase(':memory:');
+  try {
+    dbApi.upsertQa('Notice period', '30 days');
+    const profile = {
+      firstName: 'Yuvraj',
+      lastName: 'Sikarwar',
+      email: 'yuvraj@example.com',
+      linkedin: 'https://linkedin.com/in/yuvraj',
+    };
+
+    assert.equal(resolveFieldValue({ label: 'First Name *' }, profile, dbApi), 'Yuvraj');
+    assert.equal(resolveFieldValue({ label: 'Email Address' }, profile, dbApi), 'yuvraj@example.com');
+    assert.equal(resolveFieldValue({ label: 'LinkedIn Profile' }, profile, dbApi), 'https://linkedin.com/in/yuvraj');
+    assert.equal(resolveFieldValue({ label: 'What is your notice period?' }, profile, dbApi), '30 days');
+    assert.equal(resolveFieldValue({ label: 'Favorite color?' }, profile, dbApi), null);
+  } finally {
+    dbApi.close();
+  }
+});
+
+test('Week 3: apply endpoint pauses on unknown required question, learns answer, and completes dry-run', async () => {
+  const dbApi = createDatabase(':memory:');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-apply-w3-'));
+  const resumesDir = path.join(tempRoot, 'resumes');
+  const screenshotsDir = path.join(tempRoot, 'screenshots');
+
+  const fakeActions = [];
+  const fakeLauncher = async () => ({
+    page: {
+      goto: async () => {},
+      locator: (selector) => ({
+        fill: async (val) => fakeActions.push({ type: 'fill', selector, val }),
+        selectOption: async (val) => fakeActions.push({ type: 'select', selector, val }),
+        first: () => ({
+          count: async () => (selector.includes('file') ? 1 : 0),
+          setInputFiles: async (filePath) => fakeActions.push({ type: 'upload', filePath }),
+          click: async () => fakeActions.push({ type: 'click', selector }),
+        }),
+      }),
+      evaluate: async (fn) => {
+        const src = fn.toString();
+        if (src.includes('input[type="password"]')) return null;
+        return [
+          {
+            selector: '[data-jh-field="job-hunter-field-0"]',
+            tag: 'input',
+            type: 'text',
+            name: 'first_name',
+            placeholder: '',
+            label: 'First Name *',
+            currentValue: '',
+            required: true,
+          },
+          {
+            selector: '[data-jh-field="job-hunter-field-1"]',
+            tag: 'input',
+            type: 'text',
+            name: 'custom_q',
+            placeholder: '',
+            label: 'How did you hear about us? *',
+            currentValue: '',
+            required: true,
+          },
+        ];
+      },
+      screenshot: async ({ path: out }) => {
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        fs.writeFileSync(out, 'PNG_PLACEHOLDER');
+      },
+    },
+    close: async () => {},
+  });
+
+  const server = await startTestServer(dbApi, {
+    tailorOptions: { resumesDir, useLlm: false },
+    applierOptions: {
+      screenshotsDir,
+      browserLauncher: fakeLauncher,
+      profile: { firstName: 'Yuvraj', email: 'yuvraj@example.com' },
+    },
+  });
+
+  try {
+    const createRes = await fetch(`${server.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://boards.greenhouse.io/example/jobs/1',
+        company: 'Example',
+        title: 'Backend Node Engineer',
+        location: 'Remote',
+      }),
+    });
+    const { job } = await createRes.json();
+
+    await fetch(`${server.baseUrl}/api/jobs/${job.id}/tailor`, { method: 'POST' });
+    await fetch(`${server.baseUrl}/api/jobs/${job.id}/approve`, { method: 'POST' });
+
+    // 1. First run hits unknown required question -> PAUSED_ON_ISSUE
+    const pauseRun = await fetch(`${server.baseUrl}/api/jobs/${job.id}/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(pauseRun.status, 200);
+    const pausePayload = await pauseRun.json();
+    assert.equal(pausePayload.result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(pausePayload.result.issueNote, /Unknown required question: How did you hear about us\?/);
+
+    // 2. User resolves & saves to QA memory -> READY_TO_RESUME
+    const resumeRes = await fetch(`${server.baseUrl}/api/jobs/${job.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userResolution: 'GitHub',
+        saveToQa: true,
+        questionPattern: 'How did you hear about us?',
+      }),
+    });
+    assert.equal(resumeRes.status, 200);
+
+    // 3. Re-run in dry-run -> fills both fields, uploads PDF, stops before Submit
+    const dryRun = await fetch(`${server.baseUrl}/api/jobs/${job.id}/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(dryRun.status, 200);
+    const dryPayload = await dryRun.json();
+    assert.equal(dryPayload.result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(dryPayload.result.issueNote, /Dry-run filled 2 field\(s\) \+ uploaded tailored PDF/);
+    assert.ok(fakeActions.some((a) => a.type === 'upload'));
+    assert.ok(fakeActions.some((a) => a.val === 'GitHub'));
+
+    // Verify screenshot is served by Express
+    const shotName = path.basename(dryPayload.result.screenshotPath);
+    const shotRes = await fetch(`${server.baseUrl}/screenshots/${shotName}`);
+    assert.equal(shotRes.status, 200);
+  } finally {
+    await server.close();
+    dbApi.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Week 3: real Playwright Chrome fills local HTML form, uploads PDF, and captures screenshot', async (t) => {
+  if (!resolveChromePath()) {
+    t.skip('No local Chrome binary available');
+    return;
+  }
+
+  const dbApi = createDatabase(':memory:');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-apply-real-'));
+  const resumesDir = path.join(tempRoot, 'resumes');
+  const screenshotsDir = path.join(tempRoot, 'screenshots');
+  const userDataDir = path.join(tempRoot, 'browser-profile');
+
+  const formServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`
+      <html><body>
+        <h1>Apply: Backend Engineer</h1>
+        <form id="application_form">
+          <label for="fname">First Name *</label>
+          <input id="fname" name="first_name" required />
+          <label for="email">Email *</label>
+          <input id="email" name="email" type="email" required />
+          <label for="resume">Resume</label>
+          <input id="resume" name="resume" type="file" />
+          <button type="submit">Submit Application</button>
+        </form>
+      </body></html>
+    `);
+  });
+
+  await new Promise((resolve) => formServer.listen(0, '127.0.0.1', resolve));
+  const formPort = formServer.address().port;
+
+  const server = await startTestServer(dbApi, {
+    tailorOptions: { resumesDir, useLlm: false },
+    applierOptions: {
+      screenshotsDir,
+      userDataDir,
+      headless: true,
+      profile: { firstName: 'Yuvraj', email: 'yuvraj@example.com' },
+    },
+  });
+
+  try {
+    const createRes = await fetch(`${server.baseUrl}/api/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${formPort}/apply`,
+        company: 'Local ATS',
+        title: 'Backend Engineer',
+      }),
+    });
+    const { job } = await createRes.json();
+
+    await fetch(`${server.baseUrl}/api/jobs/${job.id}/tailor`, { method: 'POST' });
+    await fetch(`${server.baseUrl}/api/jobs/${job.id}/approve`, { method: 'POST' });
+
+    const applyRes = await fetch(`${server.baseUrl}/api/jobs/${job.id}/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true }),
+    });
+    assert.equal(applyRes.status, 200);
+    const { result } = await applyRes.json();
+    assert.equal(result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(result.issueNote, /Dry-run filled 2 field\(s\) \+ uploaded tailored PDF/);
+    assert.equal(fs.existsSync(result.screenshotPath), true);
+    assert.ok(fs.statSync(result.screenshotPath).size > 1000);
+  } finally {
+    await new Promise((resolve) => formServer.close(resolve));
+    await server.close();
+    dbApi.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

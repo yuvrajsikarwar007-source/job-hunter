@@ -336,6 +336,35 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       .all(JOB_STATUS.AWAITING_APPROVAL, limit);
   }
 
+  function listRunnableJobs(limit = 10) {
+    return db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE status IN (?, ?)
+         ORDER BY CASE status WHEN ? THEN 0 ELSE 1 END, updated_at ASC, id ASC
+         LIMIT ?`
+      )
+      .all(
+        JOB_STATUS.READY_TO_RESUME,
+        JOB_STATUS.APPROVED,
+        JOB_STATUS.READY_TO_RESUME,
+        limit
+      );
+  }
+
+  function findQaAnswer(questionText = '') {
+    const normalized = String(questionText).toLowerCase().trim();
+    if (!normalized) return null;
+    const items = listQa();
+    for (const item of items) {
+      const pattern = String(item.question_pattern || '').toLowerCase().trim();
+      if (pattern && (normalized.includes(pattern) || pattern.includes(normalized))) {
+        return item.answer;
+      }
+    }
+    return null;
+  }
+
   return {
     db,
     insertJob,
@@ -345,8 +374,10 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     transitionJob,
     setJobResume,
     listUntailoredPendingJobs,
+    listRunnableJobs,
     upsertQa,
     listQa,
+    findQaAnswer,
     createNotification,
     listNotifications,
     markNotificationRead,

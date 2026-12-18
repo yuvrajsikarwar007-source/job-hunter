@@ -210,10 +210,11 @@
   <header>
     <div>
       <h1>Job Hunter — Control Center</h1>
-      <div class="subtitle">Week 2: Discovery, Tailored Resume PDFs, Telegram &amp; Dashboard Approvals</div>
+      <div class="subtitle">Week 3: Discovery, Tailored PDFs, Approvals &amp; Playwright Dry-Run Runner</div>
     </div>
     <div class="actions">
       <span id="telegramBadge" class="badge">Telegram: Checking...</span>
+      <button id="qaMemoryBtn">Q&amp;A Memory</button>
       <button id="desktopNotifBtn">Enable Desktop Alerts</button>
       <div class="notif-wrap">
         <button id="notifBtn">Notifications <span id="notifBadge" class="bell-badge" style="display:none">0</span></button>
@@ -227,6 +228,7 @@
       </div>
       <button id="addJobBtn">+ Add Job URL</button>
       <button id="tailorPendingBtn">Tailor Pending PDFs</button>
+      <button id="runApprovedBtn" class="approve">Run Approved (Dry-Run)</button>
       <button id="collectBtn" class="primary">Collect Jobs Now</button>
     </div>
   </header>
@@ -261,6 +263,22 @@
 
   <dialog id="detailDialog">
     <div id="detailContent"></div>
+  </dialog>
+
+  <dialog id="qaDialog">
+    <h3 style="margin-top:0">Saved Q&amp;A Memory</h3>
+    <p class="meta">Reuse your answers automatically whenever an application form asks a matching question.</p>
+    <form id="qaForm" class="form-grid" style="margin-bottom:14px">
+      <input name="questionPattern" placeholder="Question keyword (e.g. Notice period, Expected salary)" required />
+      <input name="answer" placeholder="Saved answer (e.g. 30 days)" required />
+      <div style="display:flex;justify-content:flex-end">
+        <button type="submit" class="primary">Save Answer</button>
+      </div>
+    </form>
+    <div id="qaList" style="max-height:240px;overflow:auto"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px">
+      <button onclick="document.getElementById('qaDialog').close()">Close</button>
+    </div>
   </dialog>
 
   <script>
@@ -322,6 +340,7 @@
           n.is_read ? '' : 'unread',
           n.type === 'PAUSED_ON_ISSUE' ? 'urgent' : '',
         ].filter(Boolean).join(' ');
+
         return `
           <div class="${cls}" onclick="handleNotificationClick(${n.id}, ${n.job_id || 'null'})">
             <div style="font-weight:600;font-size:0.86rem">${escapeHtml(n.title)}</div>
@@ -351,6 +370,7 @@
       container.innerHTML = STATUS_TABS.map((t) => {
         const count = t.key === '' ? stats.total : (stats.byStatus[t.key] || 0);
         const cls = t.key === activeStatus ? 'tab active' : 'tab';
+
         return `
           <button class="${cls}" onclick="setStatus('${t.key}')">
             <span class="count">${count}</span>
@@ -384,17 +404,25 @@
           `;
         } else if (job.status === 'APPROVED' || job.status === 'READY_TO_RESUME') {
           buttons += `
+            <button class="primary" onclick="applyOne(${job.id}, true)">Dry-Run Apply</button>
             <button class="warn" onclick="pauseJob(${job.id})">Simulate Pause</button>
             <button class="approve" onclick="act(${job.id}, 'submitted')">Mark Submitted</button>
             <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
           `;
         } else if (job.status === 'PAUSED_ON_ISSUE') {
+          const encodedIssue = encodeURIComponent(job.issue_note || '');
           buttons += `
-            <button class="primary" onclick="resumeJob(${job.id})">Resolve &amp; Resume</button>
+            <button class="primary" onclick="resumeJob(${job.id}, decodeURIComponent('${encodedIssue}'))">Resolve &amp; Resume</button>
+            <button class="approve" onclick="act(${job.id}, 'submitted')" style="display:none">Submit</button>
             <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
           `;
         } else if (job.status === 'SKIPPED') {
           buttons += `<button onclick="act(${job.id}, 'reopen')">Reopen</button>`;
+        }
+
+        const screenshotName = job.screenshot_path ? job.screenshot_path.split('/').pop() : '';
+        if (screenshotName) {
+          buttons += `<a href="/screenshots/${encodeURIComponent(screenshotName)}" target="_blank" rel="noreferrer"><button type="button">View Screenshot</button></a>`;
         }
 
         return `
@@ -459,10 +487,16 @@
       }
     };
 
-    window.resumeJob = async (id) => {
+    window.resumeJob = async (id, issueNote = '') => {
       const userResolution = prompt('Enter your answer or confirmation (e.g. "$120k" or "Completed login in browser"):');
       if (!userResolution) return;
-      const questionPattern = prompt('Optional: save to Q&A memory under question key (leave blank to skip):');
+      const defaultPattern = issueNote.startsWith('Unknown required question:')
+        ? issueNote.replace('Unknown required question:', '').trim()
+        : '';
+      const questionPattern = prompt(
+        'Optional: save to Q&A memory under question key (leave blank to skip):',
+        defaultPattern
+      );
       try {
         await api(`/api/jobs/${id}/resume`, {
           method: 'POST',
@@ -569,6 +603,68 @@
         }
       } catch {}
     }
+
+    window.applyOne = async (id, dryRun = true) => {
+      try {
+        showToast('Running Playwright dry-run filler (stops before Submit)...');
+        const { result } = await api(`/api/jobs/${id}/apply`, {
+          method: 'POST',
+          body: JSON.stringify({ dryRun }),
+        });
+        showToast(result.issueNote || `Status: ${result.status}`, result.status === 'PAUSED_ON_ISSUE');
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    async function loadQaList() {
+      const { items } = await api('/api/qa');
+      const container = document.getElementById('qaList');
+      if (!items.length) {
+        container.innerHTML = '<div class="meta">No saved Q&amp;A answers yet.</div>';
+        return;
+      }
+      container.innerHTML = items
+        .map(
+          (q) => `<div style="padding:8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px">
+            <div style="font-weight:600;font-size:0.88rem">${escapeHtml(q.question_pattern)}</div>
+            <div class="meta">${escapeHtml(q.answer)}</div>
+          </div>`
+        )
+        .join('');
+    }
+
+    document.getElementById('qaMemoryBtn').addEventListener('click', async () => {
+      await loadQaList();
+      document.getElementById('qaDialog').showModal();
+    });
+
+    document.getElementById('qaForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const formData = new FormData(e.target);
+      await api('/api/qa', {
+        method: 'POST',
+        body: JSON.stringify(Object.fromEntries(formData.entries())),
+      });
+      e.target.reset();
+      await loadQaList();
+      showToast('Saved answer to Q&A memory.');
+    });
+
+    document.getElementById('runApprovedBtn').addEventListener('click', async () => {
+      try {
+        showToast('Running approved jobs in dry-run mode...');
+        const { summary } = await api('/api/apply-approved', {
+          method: 'POST',
+          body: JSON.stringify({ dryRun: true, limit: 5 }),
+        });
+        showToast(`Processed ${summary.processed} job(s) in dry-run mode.`);
+        await loadJobs();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
 
     document.getElementById('tailorPendingBtn').addEventListener('click', async () => {
       try {
