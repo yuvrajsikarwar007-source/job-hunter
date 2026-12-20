@@ -137,50 +137,185 @@ export function selectTailoredContent(masterResume, job) {
   };
 }
 
-async function maybeRefineWithOpenAI(tailored, job, fetchImpl = fetch) {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return tailored;
+function toChatCompletionsUrl(baseUrl) {
+  const cleaned = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  return cleaned.endsWith('/chat/completions') ? cleaned : `${cleaned}/chat/completions`;
+}
 
-  try {
-    const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-    const prompt = [
-      'You are tailoring a resume summary strictly from verified candidate facts.',
-      'Do NOT invent new skills, companies, numbers, or claims.',
-      `Job Title: ${job.title} at ${job.company}`,
-      `Job Description Excerpt: ${(job.description || '').slice(0, 1500)}`,
-      `Current Candidate Summary: ${tailored.summary}`,
-      `Candidate Top Skills: ${tailored.skills.join(', ')}`,
-      'Return JSON with keys "summary" (2 concise sentences) and "tailorSummary" (1 short sentence describing alignment).',
-    ].join('\n');
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-    const res = await fetchImpl('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        response_format: { type: 'json_object' },
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.2,
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
+/**
+ * Strip personal contact details (name, email, phone, location, URLs) before sending text to free-tier LLMs.
+ */
+export function stripPiiForLlm(text, tailored = {}) {
+  let redacted = String(text || '');
+  const exactValues = [
+    tailored.name,
+    tailored.email,
+    tailored.phone,
+    tailored.location,
+    ...(tailored.links || []),
+  ]
+    .map((v) => String(v || '').trim())
+    .filter((v) => v.length >= 3);
 
-    if (!res.ok) return tailored;
-    const data = await res.json();
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) return tailored;
-    const parsed = JSON.parse(content);
-    return {
-      ...tailored,
-      summary: parsed.summary || tailored.summary,
-      tailorSummary: parsed.tailorSummary || tailored.tailorSummary,
-    };
-  } catch {
-    return tailored;
+  for (const val of exactValues) {
+    redacted = redacted.replace(new RegExp(escapeRegex(val), 'gi'), '[REDACTED]');
   }
+
+  redacted = redacted
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL]')
+    .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, '[PHONE]')
+    .replace(/\b(?:https?:\/\/|www\.)\S+/gi, '[URL]');
+
+  return redacted;
+}
+
+/**
+ * Resolve configured OpenAI-compatible LLM providers in fallback order (default: Gemini -> Groq -> OpenAI).
+ * Uses lightweight free-tier models by default for Gemini and Groq.
+ */
+export function getConfiguredLlmProviders(env = process.env) {
+  const definitions = {
+    gemini: {
+      name: 'gemini',
+      apiKey: env.GEMINI_API_KEY,
+      model: env.GEMINI_MODEL || 'gemini-3.1-flash-lite',
+      url: toChatCompletionsUrl(
+        env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai'
+      ),
+    },
+    groq: {
+      name: 'groq',
+      apiKey: env.GROQ_API_KEY,
+      model: env.GROQ_MODEL || 'openai/gpt-oss-20b',
+      url: toChatCompletionsUrl(
+        env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1'
+      ),
+    },
+    openai: {
+      name: 'openai',
+      apiKey: env.OPENAI_API_KEY,
+      model: env.OPENAI_MODEL || 'gpt-4o-mini',
+      url: toChatCompletionsUrl(
+        env.OPENAI_BASE_URL || 'https://api.openai.com/v1'
+      ),
+    },
+  };
+
+  const order = String(env.LLM_PROVIDER_ORDER || 'gemini,groq,openai')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const seen = new Set();
+  const providers = [];
+  for (const name of order) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const def = definitions[name];
+    if (def && String(def.apiKey || '').trim()) {
+      providers.push({
+        name: def.name,
+        apiKey: String(def.apiKey).trim(),
+        model: String(def.model).trim(),
+        url: def.url,
+      });
+    }
+  }
+  return providers;
+}
+
+function parseJsonObject(raw = '') {
+  const trimmed = String(raw).trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  return JSON.parse(unfenced);
+}
+
+/**
+ * Refine resume summary using configured LLM providers in order (Gemini -> Groq -> OpenAI).
+ * Strips personal contact details before calling external APIs and falls back cleanly on any failure.
+ */
+export async function refineWithLlmFallback(tailored, job, options = {}) {
+  const env = options.env || process.env;
+  const fetchImpl = options.fetchImpl || fetch;
+  const providers = options.providers || getConfiguredLlmProviders(env);
+  if (!providers.length) {
+    return { tailored, llmProvider: null };
+  }
+
+  const safeSummary = stripPiiForLlm(tailored.summary, tailored);
+  const safeJd = stripPiiForLlm((job.description || '').slice(0, 1500), tailored);
+
+  const prompt = [
+    'You are tailoring a resume summary strictly from verified candidate facts.',
+    'Do NOT invent new skills, companies, numbers, or claims.',
+    `Job Title: ${job.title} at ${job.company}`,
+    `Job Description Excerpt: ${safeJd}`,
+    `Current Candidate Summary: ${safeSummary}`,
+    `Candidate Top Skills: ${(tailored.skills || []).join(', ')}`,
+    'Return ONLY valid JSON with keys "summary" (2 concise sentences) and "tailorSummary" (1 short sentence describing alignment).',
+  ].join('\n');
+
+  for (const provider of providers) {
+    try {
+      const res = await fetchImpl(provider.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${provider.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: provider.model,
+          response_format: { type: 'json_object' },
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.2,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!res.ok) {
+        console.warn(`[Tailor] ${provider.name} (${provider.model}) returned HTTP ${res.status}; trying next provider.`);
+        continue;
+      }
+
+      const data = await res.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (!content) {
+        console.warn(`[Tailor] ${provider.name} returned empty content; trying next provider.`);
+        continue;
+      }
+
+      const parsed = parseJsonObject(content);
+      const nextSummary =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : tailored.summary;
+      const nextTailorSummary =
+        typeof parsed.tailorSummary === 'string' && parsed.tailorSummary.trim()
+          ? parsed.tailorSummary.trim()
+          : tailored.tailorSummary;
+
+      return {
+        tailored: {
+          ...tailored,
+          summary: nextSummary,
+          tailorSummary: nextTailorSummary,
+        },
+        llmProvider: provider.name,
+      };
+    } catch (err) {
+      console.warn(`[Tailor] ${provider.name} (${provider.model}) failed: ${err.message}; trying next provider.`);
+    }
+  }
+
+  return { tailored, llmProvider: null };
 }
 
 /**
@@ -338,8 +473,15 @@ export async function tailorJob(dbApi, jobId, options = {}) {
   const jobWithDesc = { ...existing, description: fullDescription };
 
   let tailored = selectTailoredContent(masterResume, jobWithDesc);
+  let llmProvider = null;
   if (options.useLlm !== false) {
-    tailored = await maybeRefineWithOpenAI(tailored, jobWithDesc, fetchImpl);
+    const refined = await refineWithLlmFallback(tailored, jobWithDesc, {
+      fetchImpl,
+      env: options.env,
+      providers: options.providers,
+    });
+    tailored = refined.tailored;
+    llmProvider = refined.llmProvider;
   }
 
   const fileName = `resume_${jobId}.pdf`;
@@ -356,6 +498,7 @@ export async function tailorJob(dbApi, jobId, options = {}) {
     job: updatedJob,
     resumePath: outputPath,
     tailorSummary: tailored.tailorSummary,
+    llmProvider,
   };
 }
 

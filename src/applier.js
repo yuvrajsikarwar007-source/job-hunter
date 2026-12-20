@@ -304,11 +304,15 @@ export async function applyToJob(dbApi, jobId, options = {}) {
     }
 
     if (unknownRequired.length > 0) {
-      const cleanQuestion = unknownRequired[0].replace(/\*/g, '').trim();
+      const cleaned = unknownRequired.map((q) => q.replace(/\*/g, '').trim()).filter(Boolean);
       const screenshotPath = path.join(screenshotsDir, `job_${job.id}_question.png`);
       await page.screenshot({ path: screenshotPath, fullPage: true });
+      const issueNote =
+        cleaned.length === 1
+          ? `Unknown required question: ${cleaned[0]}`
+          : `Unknown required questions (${cleaned.length}): ${cleaned.join('; ')}`;
       return await pauseWithIssue(dbApi, job, {
-        issueNote: `Unknown required question: ${cleanQuestion}`,
+        issueNote,
         screenshotPath,
         onPause: options.onNotify,
       });
@@ -338,8 +342,35 @@ export async function applyToJob(dbApi, jobId, options = {}) {
       });
     }
 
+    const urlBeforeSubmit = typeof page.url === 'function' ? page.url() : '';
     await submitBtn.click();
     await page.waitForLoadState('domcontentloaded').catch(() => {});
+    const urlAfterSubmit = typeof page.url === 'function' ? page.url() : '';
+
+    const confirmed = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase();
+        return /thank you|application (has been )?(submitted|received)|we('ve| have) received your application|successfully submitted|confirmation/.test(
+          text
+        );
+      })
+      .catch(() => false);
+
+    const urlChanged = Boolean(
+      urlBeforeSubmit && urlAfterSubmit && urlAfterSubmit !== urlBeforeSubmit
+    );
+
+    if (!confirmed && !urlChanged) {
+      const screenshotPath = path.join(screenshotsDir, `job_${job.id}_unconfirmed.png`);
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+      return await pauseWithIssue(dbApi, job, {
+        issueNote:
+          'Clicked Submit, but no confirmation message or URL change was detected — verify screenshot before marking SUBMITTED.',
+        screenshotPath,
+        onPause: options.onNotify,
+      });
+    }
+
     const screenshotPath = path.join(screenshotsDir, `job_${job.id}_submitted.png`);
     await page.screenshot({ path: screenshotPath, fullPage: true });
 

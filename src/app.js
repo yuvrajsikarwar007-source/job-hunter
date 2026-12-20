@@ -8,6 +8,7 @@ import { collectJobs } from './collector.js';
 import { tailorJob, tailorPendingJobs } from './tailor.js';
 import { createTelegramClient } from './telegram.js';
 import { applyToJob, runApprovedQueue } from './applier.js';
+import { createPipelineRunner } from './pipeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -45,6 +46,16 @@ export function createApp(dbApi, options = {}) {
         ...(options.collectorOptions || {}),
         onNotify: emitNotification,
       }));
+  const pipeline =
+    options.pipeline ||
+    createPipelineRunner(dbApi, {
+      telegram,
+      collectFn: options.collectFn ? () => options.collectFn() : undefined,
+      collectorOptions: options.collectorOptions,
+      tailorOptions: options.tailorOptions,
+      applierOptions: options.applierOptions,
+      onNotify: emitNotification,
+    });
 
   app.use(express.json());
   app.use(express.static(PUBLIC_DIR));
@@ -177,7 +188,11 @@ export function createApp(dbApi, options = {}) {
         jobId: job.id,
       });
       emitNotification(notification);
-      telegram.sendIssueAlert(job).catch(() => {});
+      if (telegram.isConfigured()) {
+        telegram.sendIssueAlert(job).catch((err) => {
+          console.error(`[Telegram] Issue alert failed for job ${job.id}:`, err.message);
+        });
+      }
       res.json({ job, notification, stats: dbApi.getStats() });
     } catch (err) {
       handleTransitionError(err, res);
@@ -329,16 +344,35 @@ export function createApp(dbApi, options = {}) {
   const handleApplyNotify = ({ job, notification }) => {
     emitNotification(notification);
     if (job?.status === JOB_STATUS.PAUSED_ON_ISSUE && telegram.isConfigured()) {
-      telegram.sendIssueAlert(job).catch(() => {});
+      telegram.sendIssueAlert(job).catch((err) => {
+        console.error(`[Telegram] Issue alert failed for job ${job.id}:`, err.message);
+      });
     }
   };
+
+  app.post('/api/pipeline/run', async (req, res) => {
+    try {
+      const summary = await pipeline.run({
+        autoCollect: req.body?.autoCollect,
+        autoTailor: req.body?.autoTailor,
+        autoApply: req.body?.autoApply,
+        dryRun: req.body?.dryRun,
+      });
+      res.json({ summary, stats: dbApi.getStats() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
 
   app.post('/api/jobs/:id/apply', async (req, res) => {
     const id = parseId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid job id' });
 
     try {
-      const dryRun = req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : true;
+      const dryRun =
+        req.body?.dryRun !== undefined
+          ? Boolean(req.body.dryRun)
+          : process.env.DRY_RUN !== 'false';
       const result = await applyToJob(dbApi, id, {
         ...(options.applierOptions || {}),
         dryRun,
@@ -352,7 +386,10 @@ export function createApp(dbApi, options = {}) {
 
   app.post('/api/apply-approved', async (req, res) => {
     try {
-      const dryRun = req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : true;
+      const dryRun =
+        req.body?.dryRun !== undefined
+          ? Boolean(req.body.dryRun)
+          : process.env.DRY_RUN !== 'false';
       const limit = Math.min(20, Math.max(1, Number(req.body?.limit) || 5));
       const summary = await runApprovedQueue(dbApi, {
         ...(options.applierOptions || {}),

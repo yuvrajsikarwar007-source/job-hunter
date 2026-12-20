@@ -4,10 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createDatabase, JOB_STATUS } from '../src/db.js';
-import { collectJobs, evaluateJob } from '../src/collector.js';
+import { collectJobs, evaluateJob, normalizeJobUrl } from '../src/collector.js';
+import { createPipelineRunner } from '../src/pipeline.js';
 import { createApp } from '../src/app.js';
 import { createTelegramClient } from '../src/telegram.js';
-import { resolveFieldValue, resolveChromePath } from '../src/applier.js';
+import {
+  getConfiguredLlmProviders,
+  refineWithLlmFallback,
+  stripPiiForLlm,
+} from '../src/tailor.js';
+import { applyToJob, resolveFieldValue, resolveChromePath } from '../src/applier.js';
 import http from 'node:http';
 
 function startTestServer(dbApi, options = {}) {
@@ -495,6 +501,255 @@ test('Week 3: real Playwright Chrome fills local HTML form, uploads PDF, and cap
   } finally {
     await new Promise((resolve) => formServer.close(resolve));
     await server.close();
+    dbApi.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('LLM tailoring strips PII and uses lightweight Google Gemini -> Groq fallback', async () => {
+  const redacted = stripPiiForLlm(
+    'Contact Jane Doe at jane@example.com or +1 (555) 123-4567 or https://github.com/janedoe in Bengaluru',
+    {
+      name: 'Jane Doe',
+      email: 'jane@example.com',
+      phone: '+1 (555) 123-4567',
+      location: 'Bengaluru',
+      links: ['github.com/janedoe'],
+    }
+  );
+  assert.ok(!redacted.includes('Jane Doe'));
+  assert.ok(!redacted.includes('jane@example.com'));
+  assert.ok(!redacted.includes('555'));
+  assert.ok(!redacted.includes('github.com/janedoe'));
+  assert.ok(!redacted.includes('Bengaluru'));
+
+  const providers = getConfiguredLlmProviders({
+    GEMINI_API_KEY: 'gem-key',
+    GROQ_API_KEY: 'groq-key',
+  });
+  assert.deepEqual(
+    providers.map((p) => ({ name: p.name, model: p.model })),
+    [
+      { name: 'gemini', model: 'gemini-3.1-flash-lite' },
+      { name: 'groq', model: 'openai/gpt-oss-20b' },
+    ]
+  );
+
+  const reordered = getConfiguredLlmProviders({
+    LLM_PROVIDER_ORDER: 'groq,gemini',
+    GEMINI_API_KEY: 'gem-key',
+    GROQ_API_KEY: 'groq-key',
+  });
+  assert.deepEqual(reordered.map((p) => p.name), ['groq', 'gemini']);
+
+  const baseTailored = {
+    name: 'Jane Doe',
+    email: 'jane@example.com',
+    phone: '+1 (555) 123-4567',
+    location: 'Bengaluru',
+    links: ['github.com/janedoe'],
+    summary: 'Backend engineer Jane Doe (jane@example.com) building APIs.',
+    skills: ['Node.js', 'SQLite'],
+    tailorSummary: 'Deterministic summary',
+  };
+  const job = { title: 'Backend Engineer', company: 'Acme', description: 'Node.js APIs' };
+
+  // 1. Gemini 429 -> falls back to Groq (and strips markdown JSON fences + PII)
+  const calls = [];
+  const fallbackResult = await refineWithLlmFallback(baseTailored, job, {
+    providers,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return { ok: false, status: 429, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content:
+                  '```json\n{"summary":"Node.js engineer focused on APIs.","tailorSummary":"Aligned via Groq."}\n```',
+              },
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  assert.equal(fallbackResult.llmProvider, 'groq');
+  assert.equal(fallbackResult.tailored.summary, 'Node.js engineer focused on APIs.');
+  assert.equal(fallbackResult.tailored.tailorSummary, 'Aligned via Groq.');
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[0].body.messages[0].content.includes('jane@example.com'));
+  assert.ok(!calls[0].body.messages[0].content.includes('Jane Doe'));
+
+  // 2. Both providers fail -> falls back cleanly to deterministic summary
+  const failResult = await refineWithLlmFallback(baseTailored, job, {
+    providers,
+    fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+  });
+  assert.equal(failResult.llmProvider, null);
+  assert.equal(failResult.tailored.summary, baseTailored.summary);
+  assert.equal(failResult.tailored.tailorSummary, baseTailored.tailorSummary);
+});
+
+test('collector uses word-boundary matching and normalizes tracking params in URLs', () => {
+  const filters = {
+    includeKeywords: ['react', 'node'],
+    excludeKeywords: ['vp'],
+    locations: ['remote'],
+  };
+
+  // "vp" must NOT exclude "MVP", and "react" must NOT match "Reactive"
+  const mvpNode = evaluateJob(
+    { title: 'MVP Node Engineer', location: 'Remote', description: 'Build Node APIs' },
+    filters
+  );
+  assert.equal(mvpNode.accepted, true);
+
+  const reactive = evaluateJob(
+    { title: 'Reactive Systems Architect', location: 'Remote', description: 'Scala and Akka' },
+    filters
+  );
+  assert.equal(reactive.accepted, false);
+
+  const a = normalizeJobUrl('https://boards.greenhouse.io/acme/jobs/123?gh_jid=123&utm_source=linkedin&gh_src=abc#app');
+  const b = normalizeJobUrl('https://boards.greenhouse.io/acme/jobs/123?gh_jid=123&ref=twitter');
+  assert.equal(a, 'https://boards.greenhouse.io/acme/jobs/123?gh_jid=123');
+  assert.equal(a, b);
+});
+
+test('pipeline runner chains collect -> tailor, guards overlaps, and respects AUTO_APPLY=false', async () => {
+  const dbApi = createDatabase(':memory:');
+  const calls = [];
+  let releaseCollect;
+
+  const seeded = dbApi.insertJob({
+    url: 'https://jobs.example/pipeline-test',
+    source: 'Manual',
+    company: 'Acme',
+    title: 'Engineer',
+  });
+
+  const pipeline = createPipelineRunner(dbApi, {
+    collectFn: async () => {
+      calls.push('collect');
+      await new Promise((resolve) => {
+        releaseCollect = resolve;
+      });
+      return { fetched: 1, matched: 1, inserted: 1, duplicates: 0, errors: [] };
+    },
+    tailorFn: async () => {
+      calls.push('tailor');
+      return { processed: 1, tailored: 1, jobs: [{ id: seeded.id, title: 'Engineer' }] };
+    },
+    applyFn: async () => {
+      calls.push('apply');
+      return { processed: 0, results: [] };
+    },
+  });
+
+  try {
+    const first = pipeline.run({ env: { AUTO_COLLECT: 'true', AUTO_TAILOR: 'true', AUTO_APPLY: 'false' } });
+    // Wait a tick for collectFn to start
+    await Promise.resolve();
+    assert.equal(pipeline.isRunning(), true);
+
+    const overlap = await pipeline.run({ env: { AUTO_COLLECT: 'true' } });
+    assert.equal(overlap.skipped, true);
+
+    releaseCollect();
+    const summary = await first;
+    assert.equal(pipeline.isRunning(), false);
+    assert.deepEqual(calls, ['collect', 'tailor']);
+    assert.equal(summary.tailor.tailored, 1);
+    assert.equal(summary.apply, null);
+  } finally {
+    dbApi.close();
+  }
+});
+
+test('applyToJob lists all unknown required questions and pauses on unconfirmed submit', async () => {
+  const dbApi = createDatabase(':memory:');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-apply-checks-'));
+
+  const makeLauncher = (fields, submitConfirmed) => async () => ({
+    page: {
+      url: () => 'https://boards.greenhouse.io/acme/jobs/1',
+      goto: async () => {},
+      waitForLoadState: async () => {},
+      locator: (selector) => ({
+        fill: async () => {},
+        selectOption: async () => {},
+        first: () => ({
+          count: async () => (selector.includes('submit') ? 1 : 0),
+          click: async () => {},
+        }),
+      }),
+      evaluate: async (fn) => {
+        const src = fn.toString();
+        if (src.includes('input[type="password"]')) return null;
+        if (src.includes('thank you')) return submitConfirmed;
+        return fields;
+      },
+      screenshot: async ({ path: out }) => {
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        fs.writeFileSync(out, 'PNG');
+      },
+    },
+    close: async () => {},
+  });
+
+  try {
+    const j1 = dbApi.insertJob({
+      url: 'https://boards.greenhouse.io/acme/jobs/1',
+      source: 'Manual',
+      company: 'Acme',
+      title: 'Engineer',
+      status: JOB_STATUS.APPROVED,
+    });
+
+    const multiMissing = await applyToJob(dbApi, j1.id, {
+      dryRun: true,
+      screenshotsDir: tempRoot,
+      profile: {},
+      browserLauncher: makeLauncher(
+        [
+          { selector: '#q1', tag: 'input', type: 'text', name: 'q1', label: 'Favorite language *', currentValue: '', required: true },
+          { selector: '#q2', tag: 'input', type: 'text', name: 'q2', label: 'Start date *', currentValue: '', required: true },
+        ],
+        false
+      ),
+    });
+    assert.equal(multiMissing.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(multiMissing.issueNote, /Unknown required questions \(2\): Favorite language; Start date/);
+
+    const j2 = dbApi.insertJob({
+      url: 'https://boards.greenhouse.io/acme/jobs/2',
+      source: 'Manual',
+      company: 'Acme',
+      title: 'Engineer 2',
+      status: JOB_STATUS.APPROVED,
+    });
+
+    const unconfirmed = await applyToJob(dbApi, j2.id, {
+      dryRun: false,
+      screenshotsDir: tempRoot,
+      profile: { firstName: 'Jane' },
+      browserLauncher: makeLauncher(
+        [
+          { selector: '#f1', tag: 'input', type: 'text', name: 'first_name', label: 'First Name *', currentValue: '', required: true },
+        ],
+        false
+      ),
+    });
+    assert.equal(unconfirmed.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(unconfirmed.issueNote, /no confirmation message or URL change/);
+  } finally {
     dbApi.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

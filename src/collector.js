@@ -22,6 +22,52 @@ function stripHtml(html = '') {
     .trim();
 }
 
+const TRACKING_PARAMS = new Set([
+  'gh_src',
+  'lever-source',
+  'ref',
+  'referer',
+  'referrer',
+  'source',
+  'fbclid',
+  'gclid',
+  'mc_cid',
+  'mc_eid',
+]);
+
+/**
+ * Strip tracking query parameters and hash fragments so duplicate job postings normalize to one URL.
+ */
+export function normalizeJobUrl(rawUrl = '') {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = '';
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith('utm_') || TRACKING_PARAMS.has(lower)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    parsed.searchParams.sort();
+    return parsed.toString().replace(/\/+$/, (m) => (parsed.pathname === '/' ? '/' : m));
+  } catch {
+    return trimmed;
+  }
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesKeyword(text, keyword) {
+  const kw = String(keyword || '').trim().toLowerCase();
+  if (!kw) return false;
+  const pattern = new RegExp(`(^|[^a-z0-9])${escapeRegExp(kw)}([^a-z0-9]|$)`, 'i');
+  return pattern.test(text);
+}
+
 /**
  * Score and filter a normalized job against configured include/exclude keywords and locations.
  */
@@ -35,7 +81,7 @@ export function evaluateJob(job, filters = {}) {
   const locationLower = (job.location || '').toLowerCase();
 
   for (const blocked of excludeKeywords) {
-    if (blocked && titleLower.includes(blocked)) {
+    if (blocked && matchesKeyword(titleLower, blocked)) {
       return { accepted: false, reason: `Excluded keyword: ${blocked}`, score: 0 };
     }
   }
@@ -44,8 +90,8 @@ export function evaluateJob(job, filters = {}) {
   let titleMatches = 0;
   for (const kw of includeKeywords) {
     if (!kw) continue;
-    if (bodyLower.includes(kw)) matchedIncludes += 1;
-    if (titleLower.includes(kw)) titleMatches += 1;
+    if (matchesKeyword(bodyLower, kw)) matchedIncludes += 1;
+    if (matchesKeyword(titleLower, kw)) titleMatches += 1;
   }
 
   if (includeKeywords.length > 0 && matchedIncludes === 0) {
@@ -152,13 +198,15 @@ export async function collectJobs(dbApi, options = {}) {
 
       for (const job of jobs) {
         if (insertedFromSource >= maxNew) break;
-        if (!job.url) continue;
+        const normalizedUrl = normalizeJobUrl(job.url);
+        if (!normalizedUrl) continue;
         const evaluation = evaluateJob(job, config.filters);
         if (!evaluation.accepted) continue;
 
         summary.matched += 1;
         const res = dbApi.insertJob({
           ...job,
+          url: normalizedUrl,
           matchScore: evaluation.score,
           status: JOB_STATUS.AWAITING_APPROVAL,
         });
