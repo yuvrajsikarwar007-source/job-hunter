@@ -5,5 +5,8 @@ data/*.db-shm
 data/resumes/*.pdf
 data/screenshots/*
 data/browser-profile/
+data/*.log
 .env
+config/profile.json
+config/master_resume.json
 .DS_Store

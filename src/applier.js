@@ -215,6 +215,146 @@ async function pauseWithIssue(dbApi, job, { issueNote, screenshotPath, onPause }
   return { status: updated.status, job: updated, notification, screenshotPath, issueNote };
 }
 
+function stripUrlHash(rawUrl = '') {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return trimmed.split('#')[0];
+  }
+}
+
+/**
+ * Check DOM validation errors, confirmation text, and non-hash URL change after clicking Submit.
+ * Returns { verified, reason, errors } so failed/blocked submits are never marked SUBMITTED.
+ */
+export async function verifySubmission(page, urlBeforeSubmit = '', options = {}) {
+  const before = stripUrlHash(urlBeforeSubmit);
+  const pollMs = Number(options.pollMs ?? 500);
+  const maxAttempts = Math.max(1, Number(options.maxAttempts ?? 4));
+
+  let lastCheck = { hasConfirmation: false, confirmationMatch: '', errors: [] };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const urlAfter = stripUrlHash(typeof page.url === 'function' ? page.url() : '');
+    const urlChanged = Boolean(before && urlAfter && urlAfter !== before);
+
+    const domCheck = await page
+      .evaluate(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+            return false;
+          }
+          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+          return !rect || rect.width > 0 || rect.height > 0;
+        };
+
+        const errors = [];
+        const seen = new Set();
+        const addError = (msg) => {
+          const clean = String(msg || '').replace(/\s+/g, ' ').trim();
+          if (!clean || seen.has(clean)) return;
+          seen.add(clean);
+          errors.push(clean.slice(0, 120));
+        };
+
+        // 1. HTML5 client-side validation failures
+        const invalidControls = Array.from(
+          document.querySelectorAll('form :invalid, form [aria-invalid="true"]')
+        );
+        for (const el of invalidControls) {
+          if (!isVisible(el)) continue;
+          const label =
+            el.getAttribute('aria-label') ||
+            el.getAttribute('placeholder') ||
+            el.getAttribute('name') ||
+            el.id ||
+            'Required field';
+          const msg = el.validationMessage || 'Invalid or missing value';
+          addError(`${label}: ${msg}`);
+        }
+
+        // 2. Visible inline/banner error messages
+        const errorSelectors = [
+          '[role="alert"]',
+          '.field_with_errors',
+          '.field-error',
+          '.validation-error',
+          '.error-message',
+          '.form-error',
+          '.invalid-feedback',
+          '.error',
+        ].join(', ');
+        for (const el of Array.from(document.querySelectorAll(errorSelectors))) {
+          if (!isVisible(el)) continue;
+          const text = el.innerText || el.textContent || '';
+          if (text.trim()) addError(text);
+        }
+
+        // 3. Explicit submission confirmation phrasing (avoids matching "email confirmation" labels)
+        const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ');
+        const match = bodyText.match(
+          /thank you(?:\s+for\s+(?:applying|your\s+application))?|application\s+(?:has\s+been\s+)?(?:submitted|received)|we(?:'ve|\s+have)\s+received\s+your\s+application|successfully\s+submitted|your\s+application\s+is\s+complete/i
+        );
+
+        return {
+          hasConfirmation: Boolean(match),
+          confirmationMatch: match ? match[0] : '',
+          errors: errors.slice(0, 5),
+        };
+      })
+      .catch(() => ({ hasConfirmation: false, confirmationMatch: '', errors: [] }));
+
+    lastCheck = domCheck || { hasConfirmation: false, confirmationMatch: '', errors: [] };
+    if (!Array.isArray(lastCheck.errors)) lastCheck.errors = [];
+
+    // Validation/field errors always beat URL/text signals
+    if (lastCheck.errors.length > 0) {
+      return {
+        verified: false,
+        reason: `Submission blocked by validation/field error(s): ${lastCheck.errors.join('; ')}`,
+        errors: lastCheck.errors,
+      };
+    }
+
+    if (lastCheck.hasConfirmation) {
+      return {
+        verified: true,
+        reason: `confirmed by text ("${lastCheck.confirmationMatch || 'confirmation'}")`,
+        errors: [],
+      };
+    }
+
+    if (urlChanged) {
+      return {
+        verified: true,
+        reason: `confirmed by URL change (${urlAfter})`,
+        errors: [],
+      };
+    }
+
+    if (attempt < maxAttempts - 1 && pollMs > 0) {
+      if (typeof page.waitForTimeout === 'function') {
+        await page.waitForTimeout(pollMs).catch(() => {});
+      } else {
+        await new Promise((r) => setTimeout(r, pollMs));
+      }
+    }
+  }
+
+  return {
+    verified: false,
+    reason:
+      'Clicked Submit, but no confirmation message or URL change was detected — verify screenshot before marking SUBMITTED.',
+    errors: lastCheck.errors,
+  };
+}
+
 /**
  * Run the Playwright form filler for an APPROVED or READY_TO_RESUME job.
  * Defaults to dryRun=true (fills form, uploads PDF, saves screenshot, pauses before Submit).
@@ -345,27 +485,15 @@ export async function applyToJob(dbApi, jobId, options = {}) {
     const urlBeforeSubmit = typeof page.url === 'function' ? page.url() : '';
     await submitBtn.click();
     await page.waitForLoadState('domcontentloaded').catch(() => {});
-    const urlAfterSubmit = typeof page.url === 'function' ? page.url() : '';
 
-    const confirmed = await page
-      .evaluate(() => {
-        const text = (document.body?.innerText || '').toLowerCase();
-        return /thank you|application (has been )?(submitted|received)|we('ve| have) received your application|successfully submitted|confirmation/.test(
-          text
-        );
-      })
-      .catch(() => false);
+    const verification = await verifySubmission(page, urlBeforeSubmit, options.verifyOptions);
 
-    const urlChanged = Boolean(
-      urlBeforeSubmit && urlAfterSubmit && urlAfterSubmit !== urlBeforeSubmit
-    );
-
-    if (!confirmed && !urlChanged) {
-      const screenshotPath = path.join(screenshotsDir, `job_${job.id}_unconfirmed.png`);
+    if (!verification.verified) {
+      const suffix = verification.errors.length > 0 ? 'validation_error' : 'unconfirmed';
+      const screenshotPath = path.join(screenshotsDir, `job_${job.id}_${suffix}.png`);
       await page.screenshot({ path: screenshotPath, fullPage: true });
       return await pauseWithIssue(dbApi, job, {
-        issueNote:
-          'Clicked Submit, but no confirmation message or URL change was detected — verify screenshot before marking SUBMITTED.',
+        issueNote: verification.reason,
         screenshotPath,
         onPause: options.onNotify,
       });
@@ -376,7 +504,7 @@ export async function applyToJob(dbApi, jobId, options = {}) {
 
     const submitted = dbApi.transitionJob(job.id, JOB_STATUS.SUBMITTED, {
       screenshotPath,
-      note: `Submitted via ${atsType} runner (${filledFields.length} fields filled)`,
+      note: `Submitted via ${atsType} runner (${filledFields.length} fields filled; ${verification.reason})`,
     });
     const notification = dbApi.createNotification({
       type: 'SUBMITTED',

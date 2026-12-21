@@ -61,13 +61,19 @@ export function selectTailoredContent(masterResume, job) {
   const jdText = `${job.title || ''} ${job.description || ''}`.toLowerCase();
   const jdTokens = new Set(tokenize(jdText));
 
+  function matchesSkillOrTag(haystack, term) {
+    const normalized = String(term || '').toLowerCase().trim();
+    if (!normalized) return false;
+    const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^a-z0-9+#])${escaped}([^a-z0-9+#]|$)`, 'i').test(haystack);
+  }
+
   const matchedSkills = [];
   const otherSkills = [];
   for (const skill of masterResume.skills || []) {
-    const normalized = skill.toLowerCase();
     const isHit =
-      jdText.includes(normalized) ||
-      tokenize(normalized).some((tok) => jdTokens.has(tok));
+      matchesSkillOrTag(jdText, skill) ||
+      tokenize(skill).some((tok) => jdTokens.has(tok));
     if (isHit) {
       matchedSkills.push(skill);
     } else {
@@ -81,7 +87,7 @@ export function selectTailoredContent(masterResume, job) {
     const textTokens = tokenize(bullet.text);
     let score = 0;
     for (const tag of tags) {
-      if (jdText.includes(tag)) score += 3;
+      if (matchesSkillOrTag(jdText, tag)) score += 3;
     }
     for (const tok of textTokens) {
       if (jdTokens.has(tok)) score += 1;
@@ -133,6 +139,7 @@ export function selectTailoredContent(masterResume, job) {
     experience: tailoredExperience,
     projects: tailoredProjects,
     education: masterResume.education || [],
+    certifications: masterResume.certifications || [],
     tailorSummary,
   };
 }
@@ -446,6 +453,18 @@ export function renderResumePdf(tailored, outputPath) {
         if (edu.period) {
           doc.font('Helvetica').fontSize(9).fillColor('#475569').text(`  (${edu.period})`);
         }
+      }
+    }
+
+    // Certifications
+    if (tailored.certifications?.length) {
+      sectionHeading('Certifications');
+      for (const cert of tailored.certifications) {
+        doc
+          .font('Helvetica')
+          .fontSize(9.3)
+          .fillColor('#1e293b')
+          .text(`•  ${cert}`, { indent: 10, lineGap: 1.5 });
       }
     }
 

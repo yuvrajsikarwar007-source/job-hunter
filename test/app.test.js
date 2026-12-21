@@ -13,7 +13,7 @@ import {
   refineWithLlmFallback,
   stripPiiForLlm,
 } from '../src/tailor.js';
-import { applyToJob, resolveFieldValue, resolveChromePath } from '../src/applier.js';
+import { applyToJob, verifySubmission, resolveFieldValue, resolveChromePath } from '../src/applier.js';
 import http from 'node:http';
 
 function startTestServer(dbApi, options = {}) {
@@ -693,7 +693,13 @@ test('applyToJob lists all unknown required questions and pauses on unconfirmed 
       evaluate: async (fn) => {
         const src = fn.toString();
         if (src.includes('input[type="password"]')) return null;
-        if (src.includes('thank you')) return submitConfirmed;
+        if (src.includes('thank you')) {
+          return {
+            hasConfirmation: Boolean(submitConfirmed),
+            confirmationMatch: submitConfirmed ? 'Thank you for applying' : '',
+            errors: [],
+          };
+        }
         return fields;
       },
       screenshot: async ({ path: out }) => {
@@ -739,6 +745,7 @@ test('applyToJob lists all unknown required questions and pauses on unconfirmed 
     const unconfirmed = await applyToJob(dbApi, j2.id, {
       dryRun: false,
       screenshotsDir: tempRoot,
+      verifyOptions: { maxAttempts: 1, pollMs: 0 },
       profile: { firstName: 'Jane' },
       browserLauncher: makeLauncher(
         [
@@ -753,4 +760,61 @@ test('applyToJob lists all unknown required questions and pauses on unconfirmed 
     dbApi.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('verifySubmission rejects validation errors and hash-only URL changes, accepts real confirmation', async () => {
+  // 1. Validation error blocks submission even if confirmation text exists on page
+  const errResult = await verifySubmission(
+    {
+      url: () => 'https://boards.greenhouse.io/acme/jobs/1/confirmation',
+      evaluate: async () => ({
+        hasConfirmation: true,
+        confirmationMatch: 'Thank you',
+        errors: ['email: Please enter a valid email address'],
+      }),
+    },
+    'https://boards.greenhouse.io/acme/jobs/1',
+    { maxAttempts: 1, pollMs: 0 }
+  );
+  assert.equal(errResult.verified, false);
+  assert.match(errResult.reason, /validation\/field error/);
+
+  // 2. Hash-only change (#app -> #error) must NOT count as redirect
+  const hashResult = await verifySubmission(
+    {
+      url: () => 'https://boards.greenhouse.io/acme/jobs/1#error',
+      evaluate: async () => ({ hasConfirmation: false, confirmationMatch: '', errors: [] }),
+    },
+    'https://boards.greenhouse.io/acme/jobs/1#app',
+    { maxAttempts: 1, pollMs: 0 }
+  );
+  assert.equal(hashResult.verified, false);
+
+  // 3. Real confirmation text passes
+  const textResult = await verifySubmission(
+    {
+      url: () => 'https://boards.greenhouse.io/acme/jobs/1',
+      evaluate: async () => ({
+        hasConfirmation: true,
+        confirmationMatch: 'Application received',
+        errors: [],
+      }),
+    },
+    'https://boards.greenhouse.io/acme/jobs/1',
+    { maxAttempts: 1, pollMs: 0 }
+  );
+  assert.equal(textResult.verified, true);
+  assert.match(textResult.reason, /Application received/);
+
+  // 4. Real URL redirect passes when no errors exist
+  const redirectResult = await verifySubmission(
+    {
+      url: () => 'https://boards.greenhouse.io/acme/jobs/1/confirmation',
+      evaluate: async () => ({ hasConfirmation: false, confirmationMatch: '', errors: [] }),
+    },
+    'https://boards.greenhouse.io/acme/jobs/1',
+    { maxAttempts: 1, pollMs: 0 }
+  );
+  assert.equal(redirectResult.verified, true);
+  assert.match(redirectResult.reason, /URL change/);
 });
