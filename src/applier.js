@@ -22,6 +22,14 @@ export function loadProfile(profilePath = DEFAULT_PROFILE_PATH) {
   return JSON.parse(fs.readFileSync(profilePath, 'utf-8'));
 }
 
+export function loadProfileFromDbOrFile(dbApi, profilePath = DEFAULT_PROFILE_PATH) {
+  if (dbApi && typeof dbApi.getAppData === 'function') {
+    const stored = dbApi.getAppData('profile');
+    if (stored && typeof stored === 'object') return stored;
+  }
+  return loadProfile(profilePath);
+}
+
 export function resolveChromePath() {
   for (const candidate of CHROME_CANDIDATES) {
     if (fs.existsSync(candidate)) return candidate;
@@ -377,7 +385,7 @@ export async function applyToJob(dbApi, jobId, options = {}) {
 
   const dryRun = options.dryRun !== undefined ? Boolean(options.dryRun) : process.env.DRY_RUN !== 'false';
   const headless = options.headless !== undefined ? Boolean(options.headless) : process.env.HEADLESS !== 'false';
-  const profile = options.profile || loadProfile(options.profilePath);
+  const profile = options.profile || loadProfileFromDbOrFile(dbApi, options.profilePath);
   const screenshotsDir = options.screenshotsDir || DEFAULT_SCREENSHOTS_DIR;
   const launcher = options.browserLauncher || defaultBrowserLauncher;
   const atsType = detectAtsType(job.url);

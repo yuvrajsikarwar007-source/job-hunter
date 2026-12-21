@@ -5,6 +5,7 @@ data/*.db-shm
 data/resumes/*.pdf
 data/screenshots/*
 data/browser-profile/
+data/backups/
 data/*.log
 .env
 config/profile.json

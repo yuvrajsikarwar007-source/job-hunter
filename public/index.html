@@ -214,6 +214,7 @@
     </div>
     <div class="actions">
       <span id="telegramBadge" class="badge">Telegram: Checking...</span>
+      <button id="settingsBtn">Profile &amp; Resume (DB)</button>
       <button id="qaMemoryBtn">Q&amp;A Memory</button>
       <button id="desktopNotifBtn">Enable Desktop Alerts</button>
       <div class="notif-wrap">
@@ -265,6 +266,41 @@
     <div id="detailContent"></div>
   </dialog>
 
+  <dialog id="settingsDialog" style="width:min(760px,95vw)">
+    <h3 style="margin-top:0">Local Database: Profile &amp; Master Resume</h3>
+    <p class="meta">Stored privately inside <code>data/jobs.db</code> (gitignored) — never committed to Git.</p>
+    <form id="profileForm" class="form-grid" style="margin-bottom:16px">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <input name="firstName" placeholder="First Name" />
+        <input name="lastName" placeholder="Last Name" />
+        <input name="fullName" placeholder="Full Name" />
+        <input name="email" type="email" placeholder="Email" />
+        <input name="phone" placeholder="Phone" />
+        <input name="location" placeholder="Location" />
+        <input name="linkedin" placeholder="LinkedIn URL" />
+        <input name="github" placeholder="GitHub URL" />
+        <input name="portfolio" placeholder="Portfolio URL" />
+        <input name="workAuthorization" placeholder="Work Authorization (Yes/No)" />
+        <input name="requireSponsorship" placeholder="Require Sponsorship (Yes/No)" />
+        <input name="noticePeriod" placeholder="Notice Period" />
+        <input name="expectedSalary" placeholder="Expected Salary" />
+        <input name="yearsOfExperience" placeholder="Years of Experience" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="submit" class="primary">Save Profile to DB</button>
+      </div>
+    </form>
+    <h4 style="margin:12px 0 6px">Master Resume (JSON)</h4>
+    <textarea id="resumeJsonInput" rows="10" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.8rem"></textarea>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
+      <button type="button" id="backupDbBtn">Backup DB Now</button>
+      <div style="display:flex;gap:8px">
+        <button type="button" id="saveResumeBtn" class="primary">Save Resume to DB</button>
+        <button type="button" onclick="document.getElementById('settingsDialog').close()">Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="qaDialog">
     <h3 style="margin-top:0">Saved Q&amp;A Memory</h3>
     <p class="meta">Reuse your answers automatically whenever an application form asks a matching question.</p>
@@ -284,6 +320,7 @@
   <script>
     const STATUS_TABS = [
       { key: '', label: 'All' },
+      { key: 'DISCOVERED', label: 'Discovered' },
       { key: 'AWAITING_APPROVAL', label: 'Needs Approval' },
       { key: 'PAUSED_ON_ISSUE', label: 'Paused (Needs You)' },
       { key: 'APPROVED', label: 'Approved' },
@@ -627,13 +664,81 @@
       }
       container.innerHTML = items
         .map(
-          (q) => `<div style="padding:8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px">
-            <div style="font-weight:600;font-size:0.88rem">${escapeHtml(q.question_pattern)}</div>
-            <div class="meta">${escapeHtml(q.answer)}</div>
+          (q) => `<div style="padding:8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:10px">
+            <div>
+              <div style="font-weight:600;font-size:0.88rem">${escapeHtml(q.question_pattern)}</div>
+              <div class="meta">${escapeHtml(q.answer)}</div>
+            </div>
+            <button type="button" class="danger" style="padding:4px 8px;font-size:0.75rem" onclick="deleteQaItem(${q.id})">Delete</button>
           </div>`
         )
         .join('');
     }
+
+    window.deleteQaItem = async (id) => {
+      try {
+        await api(`/api/qa/${id}`, { method: 'DELETE' });
+        await loadQaList();
+        showToast('Deleted Q&A memory item.');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+
+    document.getElementById('settingsBtn').addEventListener('click', async () => {
+      try {
+        const [{ profile }, { resume }] = await Promise.all([
+          api('/api/settings/profile'),
+          api('/api/settings/resume'),
+        ]);
+        const form = document.getElementById('profileForm');
+        for (const el of form.elements) {
+          if (el.name && profile[el.name] !== undefined) {
+            el.value = profile[el.name] || '';
+          }
+        }
+        document.getElementById('resumeJsonInput').value = JSON.stringify(resume, null, 2);
+        document.getElementById('settingsDialog').showModal();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('profileForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const profile = Object.fromEntries(new FormData(e.target).entries());
+        await api('/api/settings/profile', {
+          method: 'PUT',
+          body: JSON.stringify({ profile }),
+        });
+        showToast('Profile saved to local jobs.db.');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('saveResumeBtn').addEventListener('click', async () => {
+      try {
+        const parsed = JSON.parse(document.getElementById('resumeJsonInput').value);
+        await api('/api/settings/resume', {
+          method: 'PUT',
+          body: JSON.stringify({ resume: parsed }),
+        });
+        showToast('Master resume saved to local jobs.db.');
+      } catch (err) {
+        showToast(`Invalid resume JSON: ${err.message}`, true);
+      }
+    });
+
+    document.getElementById('backupDbBtn').addEventListener('click', async () => {
+      try {
+        const { backup } = await api('/api/db/backup', { method: 'POST', body: '{}' });
+        showToast(`Backup saved: ${backup.backupPath}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
 
     document.getElementById('qaMemoryBtn').addEventListener('click', async () => {
       await loadQaList();

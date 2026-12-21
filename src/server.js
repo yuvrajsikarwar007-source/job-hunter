@@ -5,10 +5,37 @@ import { createApp } from './app.js';
 import { createTelegramClient } from './telegram.js';
 import { createPipelineRunner } from './pipeline.js';
 import { sendMacNotification } from './notifier.js';
+import { loadProfile } from './applier.js';
+import { loadMasterResume } from './tailor.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const dbApi = createDatabase();
+
+// Seed profile & master_resume into local jobs.db once so personal data lives strictly in SQLite
+if (!dbApi.getAppData('profile')) {
+  try {
+    dbApi.setAppData('profile', loadProfile());
+    console.log('[DB] Seeded profile into local SQLite database');
+  } catch (err) {
+    console.warn('[DB] Could not seed profile:', err.message);
+  }
+}
+if (!dbApi.getAppData('master_resume')) {
+  try {
+    dbApi.setAppData('master_resume', loadMasterResume());
+    console.log('[DB] Seeded master_resume into local SQLite database');
+  } catch (err) {
+    console.warn('[DB] Could not seed master_resume:', err.message);
+  }
+}
+
+try {
+  const backup = dbApi.backupDatabase();
+  if (backup.created) console.log('[DB] Created daily backup:', backup.backupPath);
+} catch (err) {
+  console.warn('[DB] Startup backup failed:', err.message);
+}
 const notifier = new EventEmitter();
 const telegram = createTelegramClient();
 
@@ -29,6 +56,12 @@ const pipeline = createPipelineRunner(dbApi, {
 const app = createApp(dbApi, { notifier, telegram, pipeline });
 
 async function runScheduledPipeline(label) {
+  try {
+    const backup = dbApi.backupDatabase();
+    if (backup.created) console.log(`[${label}] Created daily DB backup:`, backup.backupPath);
+  } catch (err) {
+    console.warn(`[${label}] Daily DB backup failed:`, err.message);
+  }
   try {
     const summary = await pipeline.run();
     if (summary?.skipped) {

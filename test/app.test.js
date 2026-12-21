@@ -12,6 +12,7 @@ import {
   getConfiguredLlmProviders,
   refineWithLlmFallback,
   stripPiiForLlm,
+  tailorJob,
 } from '../src/tailor.js';
 import { applyToJob, verifySubmission, resolveFieldValue, resolveChromePath } from '../src/applier.js';
 import http from 'node:http';
@@ -817,4 +818,94 @@ test('verifySubmission rejects validation errors and hash-only URL changes, acce
   );
   assert.equal(redirectResult.verified, true);
   assert.match(redirectResult.reason, /URL change/);
+});
+
+test('db upgrade: DISCOVERED -> AWAITING_APPROVAL on tailor, longest-match QA + delete, DB profile/resume & daily backup', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-db-upgrade-'));
+  const dbPath = path.join(tempRoot, 'jobs.db');
+  const backupsDir = path.join(tempRoot, 'backups');
+  const resumesDir = path.join(tempRoot, 'resumes');
+  const dbApi = createDatabase(dbPath);
+  const server = await startTestServer(dbApi, {
+    tailorOptions: { resumesDir, useLlm: false },
+  });
+
+  try {
+    // 1. Collect inserts as DISCOVERED, tailor transitions DISCOVERED -> AWAITING_APPROVAL
+    const fakeConfig = {
+      filters: { includeKeywords: ['python'], excludeKeywords: [], locations: ['remote'] },
+      sources: [{ name: 'Mock', type: 'remotive', url: 'https://example.test', enabled: true }],
+    };
+    const fakeFetch = async () => ({
+      ok: true,
+      json: async () => ({
+        jobs: [
+          {
+            url: 'https://example.test/py-1',
+            company_name: 'Acme',
+            title: 'Python Engineer',
+            candidate_required_location: 'Remote',
+            description: 'Build Python APIs',
+          },
+        ],
+      }),
+    });
+    const collected = await collectJobs(dbApi, { config: fakeConfig, fetchImpl: fakeFetch });
+    assert.equal(collected.inserted, 1);
+    const jobId = collected.newJobs[0].id;
+    assert.equal(dbApi.getJobById(jobId).status, JOB_STATUS.DISCOVERED);
+
+    const savedResume = {
+      name: 'Test Candidate',
+      summary: 'Python developer',
+      skills: ['Python'],
+      experience: [],
+      projects: [],
+      education: [],
+    };
+    const resumePut = await fetch(`${server.baseUrl}/api/settings/resume`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resume: savedResume }),
+    });
+    assert.equal(resumePut.status, 200);
+
+    const profilePut = await fetch(`${server.baseUrl}/api/settings/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: { firstName: 'Test', email: 'test@example.com' } }),
+    });
+    assert.equal(profilePut.status, 200);
+    const profileGet = await (await fetch(`${server.baseUrl}/api/settings/profile`)).json();
+    assert.equal(profileGet.source, 'database');
+    assert.equal(profileGet.profile.firstName, 'Test');
+
+    const tailored = await tailorJob(dbApi, jobId, { resumesDir, useLlm: false });
+    assert.equal(tailored.job.status, JOB_STATUS.AWAITING_APPROVAL);
+
+    // 2. QA memory longest-match wins + DELETE /api/qa/:id
+    const q1 = dbApi.upsertQa('authorized', 'Generic Yes');
+    const q2 = dbApi.upsertQa('authorized to work in India', 'Yes, citizen');
+    assert.equal(dbApi.findQaAnswer('Are you authorized to work in India?'), 'Yes, citizen');
+    const delRes = await fetch(`${server.baseUrl}/api/qa/${q2.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    assert.equal(dbApi.findQaAnswer('Are you authorized to work in India?'), 'Generic Yes');
+    assert.ok(q1.id);
+
+    // 3. Atomic daily backup creates file and skips duplicate run unless forced
+    const firstBackup = dbApi.backupDatabase(backupsDir);
+    assert.equal(firstBackup.created, true);
+    assert.equal(fs.existsSync(firstBackup.backupPath), true);
+
+    const secondBackup = dbApi.backupDatabase(backupsDir);
+    assert.equal(secondBackup.created, false);
+    assert.equal(secondBackup.skipped, true);
+
+    const forcedBackup = dbApi.backupDatabase(backupsDir, { force: true });
+    assert.equal(forcedBackup.created, true);
+  } finally {
+    await server.close();
+    dbApi.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

@@ -86,6 +86,12 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS app_data (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
     CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(is_read, id);
   `);
@@ -263,6 +269,71 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       .all();
   }
 
+  function deleteQa(id) {
+    const existing = db.prepare(`SELECT * FROM qa_memory WHERE id = ?`).get(id);
+    if (!existing) return null;
+    db.prepare(`DELETE FROM qa_memory WHERE id = ?`).run(id);
+    return existing;
+  }
+
+  function getAppData(key, fallback = null) {
+    const row = db
+      .prepare(`SELECT value_json FROM app_data WHERE key = ?`)
+      .get(String(key));
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value_json);
+    } catch {
+      return fallback;
+    }
+  }
+
+  function setAppData(key, value) {
+    const json = JSON.stringify(value);
+    db.prepare(
+      `INSERT INTO app_data (key, value_json, updated_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = datetime('now')`
+    ).run(String(key), json);
+    return getAppData(key);
+  }
+
+  function backupDatabase(backupsDir = null, { keepDays = 7, force = false } = {}) {
+    if (dbPath === ':memory:') {
+      return { created: false, skipped: true, reason: 'In-memory database' };
+    }
+
+    const targetDir = backupsDir || path.join(path.dirname(dbPath), 'backups');
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const today = new Date().toISOString().slice(0, 10);
+    const backupPath = path.join(targetDir, `jobs-${today}.db`);
+    if (fs.existsSync(backupPath) && !force) {
+      return { created: false, skipped: true, reason: 'Daily backup already exists', backupPath };
+    }
+
+    if (fs.existsSync(backupPath) && force) {
+      fs.unlinkSync(backupPath);
+    }
+
+    const escapedPath = backupPath.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escapedPath}';`);
+
+    // Prune oldest daily snapshots beyond keepDays
+    const files = fs
+      .readdirSync(targetDir)
+      .filter((name) => /^jobs-\d{4}-\d{2}-\d{2}\.db$/.test(name))
+      .sort()
+      .reverse();
+    for (const oldFile of files.slice(Math.max(1, keepDays))) {
+      fs.rmSync(path.join(targetDir, oldFile), { force: true });
+    }
+
+    return { created: true, skipped: false, backupPath, totalBackups: Math.min(files.length, keepDays) };
+  }
+
   function createNotification({ type, title, message, jobId = null }) {
     const res = db
       .prepare(
@@ -329,11 +400,11 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     return db
       .prepare(
         `SELECT * FROM jobs
-         WHERE status = ? AND (resume_path IS NULL OR resume_path = '')
-         ORDER BY COALESCE(match_score, 0) DESC, id DESC
+         WHERE status IN (?, ?) AND (resume_path IS NULL OR resume_path = '')
+         ORDER BY CASE status WHEN ? THEN 0 ELSE 1 END, COALESCE(match_score, 0) DESC, id DESC
          LIMIT ?`
       )
-      .all(JOB_STATUS.AWAITING_APPROVAL, limit);
+      .all(JOB_STATUS.DISCOVERED, JOB_STATUS.AWAITING_APPROVAL, JOB_STATUS.DISCOVERED, limit);
   }
 
   function listRunnableJobs(limit = 10) {
@@ -355,10 +426,16 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
   function findQaAnswer(questionText = '') {
     const normalized = String(questionText).toLowerCase().trim();
     if (!normalized) return null;
-    const items = listQa();
+    const items = listQa()
+      .map((item) => ({
+        ...item,
+        _pattern: String(item.question_pattern || '').toLowerCase().trim(),
+      }))
+      .filter((item) => item._pattern.length > 0)
+      .sort((a, b) => b._pattern.length - a._pattern.length);
+
     for (const item of items) {
-      const pattern = String(item.question_pattern || '').toLowerCase().trim();
-      if (pattern && (normalized.includes(pattern) || pattern.includes(normalized))) {
+      if (normalized.includes(item._pattern) || item._pattern.includes(normalized)) {
         return item.answer;
       }
     }
@@ -377,7 +454,11 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     listRunnableJobs,
     upsertQa,
     listQa,
+    deleteQa,
     findQaAnswer,
+    getAppData,
+    setAppData,
+    backupDatabase,
     createNotification,
     listNotifications,
     markNotificationRead,

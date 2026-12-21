@@ -5,9 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JOB_STATUS } from './db.js';
 import { collectJobs } from './collector.js';
-import { tailorJob, tailorPendingJobs } from './tailor.js';
+import { tailorJob, tailorPendingJobs, loadMasterResumeFromDbOrFile } from './tailor.js';
 import { createTelegramClient } from './telegram.js';
-import { applyToJob, runApprovedQueue } from './applier.js';
+import { applyToJob, runApprovedQueue, loadProfileFromDbOrFile } from './applier.js';
 import { createPipelineRunner } from './pipeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -410,6 +410,61 @@ export function createApp(dbApi, options = {}) {
     }
     const item = dbApi.upsertQa(String(questionPattern), String(answer));
     res.status(201).json({ item });
+  });
+
+  app.delete('/api/qa/:id', (req, res) => {
+    const id = parseId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid qa id' });
+    const deleted = dbApi.deleteQa(id);
+    if (!deleted) return res.status(404).json({ error: `Q&A item ${id} not found` });
+    res.json({ deleted, items: dbApi.listQa() });
+  });
+
+  app.get('/api/settings/profile', (_req, res) => {
+    try {
+      const profile = loadProfileFromDbOrFile(dbApi, options.applierOptions?.profilePath);
+      const source = dbApi.getAppData('profile') ? 'database' : 'file';
+      res.json({ profile, source });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/settings/profile', (req, res) => {
+    const profile = req.body?.profile;
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+      return res.status(400).json({ error: 'profile object is required' });
+    }
+    const saved = dbApi.setAppData('profile', profile);
+    res.json({ profile: saved, source: 'database' });
+  });
+
+  app.get('/api/settings/resume', (_req, res) => {
+    try {
+      const resume = loadMasterResumeFromDbOrFile(dbApi, options.tailorOptions?.masterResumePath);
+      const source = dbApi.getAppData('master_resume') ? 'database' : 'file';
+      res.json({ resume, source });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.put('/api/settings/resume', (req, res) => {
+    const resume = req.body?.resume;
+    if (!resume || typeof resume !== 'object' || Array.isArray(resume) || !String(resume.name || '').trim()) {
+      return res.status(400).json({ error: 'resume object with a non-empty name is required' });
+    }
+    const saved = dbApi.setAppData('master_resume', resume);
+    res.json({ resume: saved, source: 'database' });
+  });
+
+  app.post('/api/db/backup', (_req, res) => {
+    try {
+      const result = dbApi.backupDatabase(null, { force: true });
+      res.json({ backup: result });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   app.get('/api/notifications', (req, res) => {

@@ -208,7 +208,7 @@ export async function collectJobs(dbApi, options = {}) {
           ...job,
           url: normalizedUrl,
           matchScore: evaluation.score,
-          status: JOB_STATUS.AWAITING_APPROVAL,
+          status: JOB_STATUS.DISCOVERED,
         });
 
         if (res.inserted) {

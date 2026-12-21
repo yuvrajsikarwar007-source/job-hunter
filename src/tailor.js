@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
+import { JOB_STATUS } from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MASTER_RESUME_PATH = path.resolve(__dirname, '../config/master_resume.json');
@@ -9,6 +10,14 @@ const DEFAULT_RESUMES_DIR = path.resolve(__dirname, '../data/resumes');
 
 export function loadMasterResume(resumePath = DEFAULT_MASTER_RESUME_PATH) {
   return JSON.parse(fs.readFileSync(resumePath, 'utf-8'));
+}
+
+export function loadMasterResumeFromDbOrFile(dbApi, resumePath = DEFAULT_MASTER_RESUME_PATH) {
+  if (dbApi && typeof dbApi.getAppData === 'function') {
+    const stored = dbApi.getAppData('master_resume');
+    if (stored && typeof stored === 'object') return stored;
+  }
+  return loadMasterResume(resumePath);
 }
 
 function stripHtml(html = '') {
@@ -485,7 +494,8 @@ export async function tailorJob(dbApi, jobId, options = {}) {
 
   const fetchImpl = options.fetchImpl || fetch;
   const masterResume =
-    options.masterResume || loadMasterResume(options.masterResumePath);
+    options.masterResume ||
+    loadMasterResumeFromDbOrFile(dbApi, options.masterResumePath);
   const resumesDir = options.resumesDir || DEFAULT_RESUMES_DIR;
 
   const fullDescription = await fetchMissingJobDescription(existing, fetchImpl);
@@ -507,11 +517,17 @@ export async function tailorJob(dbApi, jobId, options = {}) {
   const outputPath = path.join(resumesDir, fileName);
   await renderResumePdf(tailored, outputPath);
 
-  const updatedJob = dbApi.setJobResume(jobId, {
+  let updatedJob = dbApi.setJobResume(jobId, {
     resumePath: outputPath,
     tailorSummary: tailored.tailorSummary,
     description: fullDescription,
   });
+
+  if (updatedJob.status === JOB_STATUS.DISCOVERED) {
+    updatedJob = dbApi.transitionJob(jobId, JOB_STATUS.AWAITING_APPROVAL, {
+      note: 'Tailored PDF ready for approval',
+    });
+  }
 
   return {
     job: updatedJob,
