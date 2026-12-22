@@ -71,6 +71,7 @@ export function resolveFieldValue(field, profile, dbApi, job = {}) {
     [/notice[\s_-]*period/, profile.noticePeriod],
     [/salary|compensation|expected[\s_-]*ctc/, profile.expectedSalary],
     [/years?[\s_-]*(of)?[\s_-]*experience/, profile.yearsOfExperience],
+    [/cover[\s_-]*letter|why[\s_-]*(do you want|this company|us|interest|join)/, job.cover_letter],
   ];
 
   for (const [pattern, value] of rules) {
@@ -146,22 +147,12 @@ async function extractFormFields(page) {
       document.querySelector('form[action*="apply"]') ||
       document.querySelector('form');
     const root = form || document.body;
-    const elements = Array.from(root.querySelectorAll('input, textarea, select'));
+    const elements = Array.from(root.querySelectorAll('input, textarea, select, [role="combobox"]'));
     const fields = [];
+    const radioGroups = new Map();
+    const seen = new Set();
 
-    for (let index = 0; index < elements.length; index += 1) {
-      const el = elements[index];
-      const tag = el.tagName.toLowerCase();
-      const type = (el.getAttribute('type') || tag).toLowerCase();
-      if (['hidden', 'submit', 'button', 'reset', 'file', 'checkbox', 'radio'].includes(type)) {
-        continue;
-      }
-
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || el.disabled) {
-        continue;
-      }
-
+    const getControlLabel = (el) => {
       let label = '';
       if (el.id) {
         const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
@@ -180,20 +171,100 @@ async function extractFormFields(page) {
       if (!label) {
         label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '';
       }
+      return String(label || '').replace(/\s+/g, ' ').trim();
+    };
 
-      label = label.replace(/\s+/g, ' ').trim();
+    const getGroupLabel = (el) => {
+      const fieldset = el.closest('fieldset');
+      const legend = fieldset?.querySelector('legend');
+      if (legend) return (legend.innerText || legend.textContent || '').replace(/\s+/g, ' ').trim();
+      const container = el.closest('.application-question, .field, .form-group, [data-field]');
+      if (container) {
+        const lbl = container.querySelector('label, .text, .label, legend');
+        if (lbl) return (lbl.innerText || lbl.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+      return el.getAttribute('aria-label') || el.name || '';
+    };
+
+    for (let index = 0; index < elements.length; index += 1) {
+      const el = elements[index];
+      if (seen.has(el)) continue;
+      seen.add(el);
+
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const rawType = (el.getAttribute('type') || tag).toLowerCase();
+      if (['hidden', 'submit', 'button', 'reset', 'file'].includes(rawType)) {
+        continue;
+      }
+
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || el.disabled) {
+        continue;
+      }
+
+      const selectorId = `job-hunter-field-${index}`;
+      el.setAttribute('data-jh-field', selectorId);
+      const selector = `[data-jh-field="${selectorId}"]`;
+
+      if (rawType === 'radio') {
+        const groupKey = el.name || `radio-${index}`;
+        const optLabel = getControlLabel(el) || el.value || '';
+        const isReq =
+          el.required || el.getAttribute('aria-required') === 'true' || getGroupLabel(el).includes('*');
+        if (!radioGroups.has(groupKey)) {
+          radioGroups.set(groupKey, {
+            selector,
+            tag: 'input',
+            type: 'radio',
+            name: el.name || '',
+            placeholder: '',
+            label: getGroupLabel(el),
+            currentValue: '',
+            required: isReq,
+            options: [],
+          });
+        }
+        const group = radioGroups.get(groupKey);
+        if (el.checked) group.currentValue = optLabel || el.value || 'checked';
+        if (isReq) group.required = true;
+        group.options.push({ selector, value: el.value || '', label: optLabel });
+        continue;
+      }
+
+      if (rawType === 'checkbox') {
+        const label = getControlLabel(el);
+        const isRequired =
+          el.required || el.getAttribute('aria-required') === 'true' || label.includes('*');
+        fields.push({
+          selector,
+          tag: 'input',
+          type: 'checkbox',
+          name: el.name || '',
+          placeholder: '',
+          label,
+          currentValue: el.checked ? 'checked' : '',
+          required: isRequired,
+        });
+        continue;
+      }
+
+      const isCombobox =
+        role === 'combobox' ||
+        el.getAttribute('aria-autocomplete') === 'list' ||
+        el.getAttribute('aria-autocomplete') === 'both' ||
+        /select__input|react-select/i.test(`${el.className || ''} ${el.id || ''}`);
+
+      const label = getControlLabel(el);
       const isRequired =
         el.required ||
         el.getAttribute('aria-required') === 'true' ||
         label.includes('*');
 
-      const selectorId = `job-hunter-field-${index}`;
-      el.setAttribute('data-jh-field', selectorId);
-
       fields.push({
-        selector: `[data-jh-field="${selectorId}"]`,
+        selector,
         tag,
-        type,
+        type: isCombobox ? 'combobox' : rawType,
         name: el.name || '',
         placeholder: el.getAttribute('placeholder') || '',
         label,
@@ -202,8 +273,20 @@ async function extractFormFields(page) {
       });
     }
 
+    for (const group of radioGroups.values()) {
+      fields.push(group);
+    }
+
     return fields;
   });
+}
+
+function isTruthyAnswer(value = '') {
+  return /^(yes|true|1|checked|agree|i agree|confirm|accept)$/i.test(String(value).trim());
+}
+
+function isFalsyAnswer(value = '') {
+  return /^(no|false|0|unchecked|disagree|decline)$/i.test(String(value).trim());
 }
 
 async function pauseWithIssue(dbApi, job, { issueNote, screenshotPath, onPause }) {
@@ -438,6 +521,73 @@ export async function applyToJob(dbApi, jobId, options = {}) {
       if (field.currentValue) continue;
       const value = resolveFieldValue(field, profile, dbApi, job);
       if (value) {
+        if (field.type === 'radio' && Array.isArray(field.options)) {
+          const target = value.toLowerCase();
+          const matchedOption =
+            field.options.find(
+              (opt) =>
+                opt.label.toLowerCase() === target || opt.value.toLowerCase() === target
+            ) ||
+            field.options.find(
+              (opt) =>
+                opt.label.toLowerCase().includes(target) ||
+                opt.value.toLowerCase().includes(target)
+            );
+          if (matchedOption) {
+            const optLocator = page.locator(matchedOption.selector);
+            if (typeof optLocator.check === 'function') {
+              await optLocator.check().catch(() => optLocator.click?.());
+            } else {
+              await optLocator.click?.();
+            }
+            filledFields.push(field.label || field.name);
+          } else if (field.required) {
+            unknownRequired.push(
+              `${field.label || field.name || 'Radio field'} (no option matched "${value}")`
+            );
+          }
+          continue;
+        }
+
+        if (field.type === 'checkbox') {
+          const box = page.locator(field.selector);
+          if (isTruthyAnswer(value)) {
+            if (typeof box.check === 'function') {
+              await box.check().catch(() => box.click?.());
+            } else {
+              await box.click?.();
+            }
+            filledFields.push(field.label || field.name);
+          } else if (isFalsyAnswer(value)) {
+            if (typeof box.uncheck === 'function') {
+              await box.uncheck().catch(() => {});
+            }
+            filledFields.push(field.label || field.name);
+          } else if (field.required) {
+            unknownRequired.push(field.label || field.name || 'Required checkbox');
+          }
+          continue;
+        }
+
+        if (field.type === 'combobox') {
+          const combo = page.locator(field.selector);
+          await combo.click?.().catch(() => {});
+          await combo.fill?.(value).catch(() => {});
+          if (typeof page.waitForTimeout === 'function') {
+            await page.waitForTimeout(250).catch(() => {});
+          }
+          const optionLoc = page
+            .locator(`[role="option"]:has-text("${value.replace(/"/g, '\\"')}")`)
+            .first?.();
+          if (optionLoc && typeof optionLoc.count === 'function' && (await optionLoc.count().catch(() => 0)) > 0) {
+            await optionLoc.click().catch(() => {});
+          } else if (typeof page.keyboard?.press === 'function') {
+            await page.keyboard.press('Enter').catch(() => {});
+          }
+          filledFields.push(field.label || field.name);
+          continue;
+        }
+
         if (field.tag === 'select') {
           await page.locator(field.selector).selectOption({ label: value }).catch(async () => {
             await page.locator(field.selector).selectOption(value).catch(() => {});
@@ -550,19 +700,46 @@ export async function applyToJob(dbApi, jobId, options = {}) {
 }
 
 /**
- * Process APPROVED and READY_TO_RESUME jobs sequentially.
+ * Process APPROVED and READY_TO_RESUME jobs sequentially, enforcing DAILY_APPLY_LIMIT for live submits.
  */
 export async function runApprovedQueue(dbApi, options = {}) {
-  const runnable = dbApi.listRunnableJobs(options.limit || 5);
+  const dryRun =
+    options.dryRun !== undefined
+      ? Boolean(options.dryRun)
+      : process.env.DRY_RUN !== 'false';
+  const dailyLimit = Math.max(
+    1,
+    Number(options.dailyLimit ?? process.env.DAILY_APPLY_LIMIT) || 5
+  );
+  const submittedToday =
+    typeof dbApi.countSubmittedToday === 'function' ? dbApi.countSubmittedToday() : 0;
+  const remaining = dryRun ? Number(options.limit || dailyLimit) : Math.max(0, dailyLimit - submittedToday);
+
+  if (!dryRun && remaining === 0) {
+    return {
+      processed: 0,
+      skippedForDailyLimit: true,
+      submittedToday,
+      dailyLimit,
+      results: [],
+    };
+  }
+
+  const maxBatch = Math.min(Number(options.limit || dailyLimit), remaining);
+  const runnable = dbApi.listRunnableJobs(maxBatch);
   const results = [];
 
   for (const job of runnable) {
-    const res = await applyToJob(dbApi, job.id, options);
+    const res = await applyToJob(dbApi, job.id, { ...options, dryRun });
     results.push({ jobId: job.id, status: res.status, issueNote: res.issueNote || null });
   }
 
   return {
     processed: runnable.length,
+    skippedForDailyLimit: false,
+    submittedToday:
+      typeof dbApi.countSubmittedToday === 'function' ? dbApi.countSubmittedToday() : submittedToday,
+    dailyLimit,
     results,
   };
 }

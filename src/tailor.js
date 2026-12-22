@@ -39,28 +39,59 @@ function tokenize(text = '') {
 }
 
 /**
- * Fetch full description for Greenhouse jobs when only list metadata was stored.
+ * Fetch full description for Greenhouse, Lever, or Ashby jobs when only list metadata was stored.
  */
 export async function fetchMissingJobDescription(job, fetchImpl = fetch) {
   if (job.description && job.description.trim().length >= 40) {
     return job.description;
   }
 
-  const ghMatch = String(job.url || '').match(
-    /greenhouse\.io\/([^/]+)\/jobs\/(\d+)/i
-  );
-  if (!ghMatch) return job.description || '';
+  const url = String(job.url || '');
 
-  const [, boardToken, externalId] = ghMatch;
-  try {
-    const apiUrl = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs/${encodeURIComponent(externalId)}`;
-    const res = await fetchImpl(apiUrl, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) return job.description || '';
-    const data = await res.json();
-    return stripHtml(data.content || '').slice(0, 6000);
-  } catch {
-    return job.description || '';
+  const ghMatch = url.match(/greenhouse\.io\/([^/]+)\/jobs\/(\d+)/i);
+  if (ghMatch) {
+    const [, boardToken, externalId] = ghMatch;
+    try {
+      const apiUrl = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs/${encodeURIComponent(externalId)}`;
+      const res = await fetchImpl(apiUrl, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return job.description || '';
+      const data = await res.json();
+      return stripHtml(data.content || '').slice(0, 6000);
+    } catch {
+      return job.description || '';
+    }
   }
+
+  const leverMatch = url.match(/jobs\.lever\.co\/([^/]+)\/([a-f0-9-]+)/i);
+  if (leverMatch) {
+    const [, site, postingId] = leverMatch;
+    try {
+      const apiUrl = `https://api.lever.co/v0/postings/${encodeURIComponent(site)}/${encodeURIComponent(postingId)}`;
+      const res = await fetchImpl(apiUrl, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return job.description || '';
+      const data = await res.json();
+      return stripHtml(data.descriptionPlain || data.description || '').slice(0, 6000);
+    } catch {
+      return job.description || '';
+    }
+  }
+
+  const ashbyMatch = url.match(/jobs\.ashbyhq\.com\/([^/]+)\/([a-f0-9-]+)/i);
+  if (ashbyMatch) {
+    const [, board, postingId] = ashbyMatch;
+    try {
+      const apiUrl = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(board)}`;
+      const res = await fetchImpl(apiUrl, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return job.description || '';
+      const data = await res.json();
+      const match = (data.jobs || []).find((j) => j.id === postingId);
+      return stripHtml(match?.descriptionPlain || match?.descriptionHtml || '').slice(0, 6000);
+    } catch {
+      return job.description || '';
+    }
+  }
+
+  return job.description || '';
 }
 
 /**
@@ -254,30 +285,59 @@ function parseJsonObject(raw = '') {
   return JSON.parse(unfenced);
 }
 
+function buildDeterministicCoverLetter(tailored, job) {
+  const topSkills = (tailored.skills || []).slice(0, 4).join(', ');
+  const rolePart = job.title ? `${job.title} role` : 'open role';
+  const companyPart = job.company ? ` at ${job.company}` : '';
+  return [
+    `I am interested in the ${rolePart}${companyPart}, where my background in ${topSkills || 'software engineering'} directly aligns with the work.`,
+    `I focus on building reliable, well-structured applications and continuously sharpening my fundamentals across projects and coursework.`,
+  ].join(' ');
+}
+
 /**
- * Refine resume summary using configured LLM providers in order (Gemini -> Groq -> OpenAI).
+ * Refine resume summary, experience bullet phrasing, and short cover letter / "why this company" answer
+ * using configured LLM providers in order (Gemini -> Groq -> OpenAI).
  * Strips personal contact details before calling external APIs and falls back cleanly on any failure.
  */
 export async function refineWithLlmFallback(tailored, job, options = {}) {
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
   const providers = options.providers || getConfiguredLlmProviders(env);
+  const fallbackCoverLetter = buildDeterministicCoverLetter(tailored, job);
   if (!providers.length) {
-    return { tailored, llmProvider: null };
+    return {
+      tailored: { ...tailored, coverLetter: tailored.coverLetter || fallbackCoverLetter },
+      llmProvider: null,
+    };
   }
 
   const safeSummary = stripPiiForLlm(tailored.summary, tailored);
   const safeJd = stripPiiForLlm((job.description || '').slice(0, 1500), tailored);
+  const originalBullets = (tailored.experience || []).flatMap((exp, expIdx) =>
+    (exp.bullets || []).map((b, bIdx) => ({ expIdx, bIdx, text: stripPiiForLlm(b.text, tailored) }))
+  );
 
   const prompt = [
-    'You are tailoring a resume summary strictly from verified candidate facts.',
-    'Do NOT invent new skills, companies, numbers, or claims.',
+    'You are tailoring a resume strictly from verified candidate facts.',
+    'Do NOT invent new skills, companies, numbers, or claims. Preserve every number and fact exactly.',
     `Job Title: ${job.title} at ${job.company}`,
     `Job Description Excerpt: ${safeJd}`,
     `Current Candidate Summary: ${safeSummary}`,
     `Candidate Top Skills: ${(tailored.skills || []).join(', ')}`,
-    'Return ONLY valid JSON with keys "summary" (2 concise sentences) and "tailorSummary" (1 short sentence describing alignment).',
-  ].join('\n');
+    originalBullets.length
+      ? `Experience Bullets (keep exact same count = ${originalBullets.length}):\n${originalBullets
+          .map((b, i) => `${i + 1}. ${b.text}`)
+          .join('\n')}`
+      : null,
+    'Return ONLY valid JSON with keys:',
+    '- "summary" (2 concise sentences)',
+    '- "tailorSummary" (1 short sentence describing alignment)',
+    originalBullets.length ? `- "bullets" (array of ${originalBullets.length} tightened bullet strings)` : null,
+    '- "coverLetter" (2-3 concise sentences answering "Why this company / role?" using only verified facts)',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   for (const provider of providers) {
     try {
@@ -317,12 +377,36 @@ export async function refineWithLlmFallback(tailored, job, options = {}) {
         typeof parsed.tailorSummary === 'string' && parsed.tailorSummary.trim()
           ? parsed.tailorSummary.trim()
           : tailored.tailorSummary;
+      const nextCoverLetter =
+        typeof parsed.coverLetter === 'string' && parsed.coverLetter.trim()
+          ? parsed.coverLetter.trim()
+          : fallbackCoverLetter;
+
+      let nextExperience = tailored.experience;
+      if (
+        Array.isArray(parsed.bullets) &&
+        originalBullets.length > 0 &&
+        parsed.bullets.length === originalBullets.length &&
+        parsed.bullets.every((b) => typeof b === 'string' && b.trim())
+      ) {
+        let cursor = 0;
+        nextExperience = (tailored.experience || []).map((exp) => ({
+          ...exp,
+          bullets: (exp.bullets || []).map((b) => {
+            const rewritten = parsed.bullets[cursor].trim();
+            cursor += 1;
+            return { ...b, text: rewritten };
+          }),
+        }));
+      }
 
       return {
         tailored: {
           ...tailored,
           summary: nextSummary,
           tailorSummary: nextTailorSummary,
+          coverLetter: nextCoverLetter,
+          experience: nextExperience,
         },
         llmProvider: provider.name,
       };
@@ -331,23 +415,34 @@ export async function refineWithLlmFallback(tailored, job, options = {}) {
     }
   }
 
-  return { tailored, llmProvider: null };
+  return {
+    tailored: { ...tailored, coverLetter: tailored.coverLetter || fallbackCoverLetter },
+    llmProvider: null,
+  };
 }
 
-/**
- * Render tailored resume content into a clean single-page ATS-friendly PDF.
- */
-export function renderResumePdf(tailored, outputPath) {
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+const PDF_LAYOUTS = Object.freeze([
+  { name: 'normal', marginY: 42, marginX: 48, nameSize: 18, headlineSize: 10.5, contactSize: 9, headingSize: 10.5, headingGap: 0.55, ruleGap: 0.35, bodySize: 9.5, bulletSize: 9.3, expGap: 0.35, projGap: 0.3, lineGap: 1.5 },
+  { name: 'compact', marginY: 32, marginX: 40, nameSize: 16, headlineSize: 9.6, contactSize: 8.4, headingSize: 9.6, headingGap: 0.38, ruleGap: 0.25, bodySize: 8.6, bulletSize: 8.4, expGap: 0.22, projGap: 0.2, lineGap: 1.0 },
+  { name: 'ultra', marginY: 24, marginX: 32, nameSize: 14.5, headlineSize: 8.8, contactSize: 7.8, headingSize: 8.8, headingGap: 0.26, ruleGap: 0.16, bodySize: 7.9, bulletSize: 7.7, expGap: 0.14, projGap: 0.12, lineGap: 0.6 },
+]);
 
+function renderPdfWithLayout(tailored, outputPath, layout) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size: 'LETTER',
-      margins: { top: 42, bottom: 42, left: 48, right: 48 },
+      bufferPages: true,
+      margins: {
+        top: layout.marginY,
+        bottom: layout.marginY,
+        left: layout.marginX,
+        right: layout.marginX,
+      },
     });
     const stream = fs.createWriteStream(outputPath);
+    let pageCount = 1;
 
-    stream.on('finish', () => resolve({ outputPath }));
+    stream.on('finish', () => resolve({ outputPath, pages: pageCount, layout: layout.name }));
     stream.on('error', reject);
     doc.on('error', reject);
     doc.pipe(stream);
@@ -355,10 +450,10 @@ export function renderResumePdf(tailored, outputPath) {
     const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
 
     const sectionHeading = (title) => {
-      doc.moveDown(0.55);
+      doc.moveDown(layout.headingGap);
       doc
         .font('Helvetica-Bold')
-        .fontSize(10.5)
+        .fontSize(layout.headingSize)
         .fillColor('#0f172a')
         .text(title.toUpperCase());
       const y = doc.y + 1;
@@ -368,13 +463,13 @@ export function renderResumePdf(tailored, outputPath) {
         .lineWidth(0.75)
         .strokeColor('#cbd5e1')
         .stroke();
-      doc.moveDown(0.35);
+      doc.moveDown(layout.ruleGap);
     };
 
     // Header
-    doc.font('Helvetica-Bold').fontSize(18).fillColor('#0f172a').text(tailored.name);
+    doc.font('Helvetica-Bold').fontSize(layout.nameSize).fillColor('#0f172a').text(tailored.name);
     if (tailored.headline) {
-      doc.font('Helvetica').fontSize(10.5).fillColor('#334155').text(tailored.headline);
+      doc.font('Helvetica').fontSize(layout.headlineSize).fillColor('#334155').text(tailored.headline);
     }
     const contactParts = [
       tailored.email,
@@ -382,13 +477,13 @@ export function renderResumePdf(tailored, outputPath) {
       tailored.location,
       ...(tailored.links || []),
     ].filter(Boolean);
-    doc.font('Helvetica').fontSize(9).fillColor('#475569').text(contactParts.join('  •  '));
+    doc.font('Helvetica').fontSize(layout.contactSize).fillColor('#475569').text(contactParts.join('  •  '));
 
     // Summary
     if (tailored.summary) {
       sectionHeading('Summary');
-      doc.font('Helvetica').fontSize(9.5).fillColor('#1e293b').text(tailored.summary, {
-        lineGap: 2,
+      doc.font('Helvetica').fontSize(layout.bodySize).fillColor('#1e293b').text(tailored.summary, {
+        lineGap: layout.lineGap,
       });
     }
 
@@ -397,9 +492,9 @@ export function renderResumePdf(tailored, outputPath) {
       sectionHeading('Skills');
       doc
         .font('Helvetica')
-        .fontSize(9.5)
+        .fontSize(layout.bodySize)
         .fillColor('#1e293b')
-        .text(tailored.skills.join('  •  '), { lineGap: 2 });
+        .text(tailored.skills.join('  •  '), { lineGap: layout.lineGap });
     }
 
     // Experience
@@ -408,22 +503,22 @@ export function renderResumePdf(tailored, outputPath) {
       for (const exp of tailored.experience) {
         doc
           .font('Helvetica-Bold')
-          .fontSize(10)
+          .fontSize(layout.headingSize - 0.5)
           .fillColor('#0f172a')
           .text(`${exp.role} — ${exp.company}`, { continued: true });
         doc
           .font('Helvetica')
-          .fontSize(9)
+          .fontSize(layout.contactSize)
           .fillColor('#475569')
           .text(`   (${[exp.period, exp.location].filter(Boolean).join(' • ')})`);
         for (const bullet of exp.bullets || []) {
           doc
             .font('Helvetica')
-            .fontSize(9.3)
+            .fontSize(layout.bulletSize)
             .fillColor('#1e293b')
-            .text(`•  ${bullet.text}`, { indent: 10, lineGap: 1.5 });
+            .text(`•  ${bullet.text}`, { indent: 10, lineGap: layout.lineGap });
         }
-        doc.moveDown(0.35);
+        doc.moveDown(layout.expGap);
       }
     }
 
@@ -433,20 +528,20 @@ export function renderResumePdf(tailored, outputPath) {
       for (const proj of tailored.projects) {
         doc
           .font('Helvetica-Bold')
-          .fontSize(10)
+          .fontSize(layout.headingSize - 0.5)
           .fillColor('#0f172a')
           .text(proj.name, { continued: Boolean(proj.tech) });
         if (proj.tech) {
-          doc.font('Helvetica').fontSize(9).fillColor('#475569').text(`  (${proj.tech})`);
+          doc.font('Helvetica').fontSize(layout.contactSize).fillColor('#475569').text(`  (${proj.tech})`);
         }
         for (const bullet of proj.bullets || []) {
           doc
             .font('Helvetica')
-            .fontSize(9.3)
+            .fontSize(layout.bulletSize)
             .fillColor('#1e293b')
-            .text(`•  ${bullet.text}`, { indent: 10, lineGap: 1.5 });
+            .text(`•  ${bullet.text}`, { indent: 10, lineGap: layout.lineGap });
         }
-        doc.moveDown(0.3);
+        doc.moveDown(layout.projGap);
       }
     }
 
@@ -456,11 +551,11 @@ export function renderResumePdf(tailored, outputPath) {
       for (const edu of tailored.education) {
         doc
           .font('Helvetica-Bold')
-          .fontSize(9.8)
+          .fontSize(layout.bulletSize + 0.4)
           .fillColor('#0f172a')
           .text(`${edu.degree} — ${edu.institution}`, { continued: Boolean(edu.period) });
         if (edu.period) {
-          doc.font('Helvetica').fontSize(9).fillColor('#475569').text(`  (${edu.period})`);
+          doc.font('Helvetica').fontSize(layout.contactSize).fillColor('#475569').text(`  (${edu.period})`);
         }
       }
     }
@@ -471,14 +566,31 @@ export function renderResumePdf(tailored, outputPath) {
       for (const cert of tailored.certifications) {
         doc
           .font('Helvetica')
-          .fontSize(9.3)
+          .fontSize(layout.bulletSize)
           .fillColor('#1e293b')
-          .text(`•  ${cert}`, { indent: 10, lineGap: 1.5 });
+          .text(`•  ${cert}`, { indent: 10, lineGap: layout.lineGap });
       }
     }
 
+    pageCount = doc.bufferedPageRange().count;
     doc.end();
   });
+}
+
+/**
+ * Render tailored resume content into an ATS-friendly PDF.
+ * Automatically retries with tighter layout presets if content overflows past 1 page.
+ */
+export async function renderResumePdf(tailored, outputPath) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  let lastResult = null;
+  for (const layout of PDF_LAYOUTS) {
+    lastResult = await renderPdfWithLayout(tailored, outputPath, layout);
+    if (lastResult.pages <= 1) {
+      return lastResult;
+    }
+  }
+  return lastResult;
 }
 
 /**
@@ -515,11 +627,13 @@ export async function tailorJob(dbApi, jobId, options = {}) {
 
   const fileName = `resume_${jobId}.pdf`;
   const outputPath = path.join(resumesDir, fileName);
-  await renderResumePdf(tailored, outputPath);
+  const pdfResult = await renderResumePdf(tailored, outputPath);
+  const coverLetter = tailored.coverLetter || buildDeterministicCoverLetter(tailored, jobWithDesc);
 
   let updatedJob = dbApi.setJobResume(jobId, {
     resumePath: outputPath,
     tailorSummary: tailored.tailorSummary,
+    coverLetter,
     description: fullDescription,
   });
 
@@ -533,6 +647,9 @@ export async function tailorJob(dbApi, jobId, options = {}) {
     job: updatedJob,
     resumePath: outputPath,
     tailorSummary: tailored.tailorSummary,
+    coverLetter,
+    pdfPages: pdfResult.pages,
+    pdfLayout: pdfResult.layout,
     llmProvider,
   };
 }

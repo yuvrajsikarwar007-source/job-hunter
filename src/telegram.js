@@ -90,23 +90,126 @@ export function createTelegramClient(options = {}) {
     return { sent: true, messageId: result.message_id, withPdf: false };
   }
 
-  async function sendIssueAlert(job) {
+  function getDashboardBaseUrl() {
+    if (process.env.PUBLIC_URL && String(process.env.PUBLIC_URL).trim()) {
+      return String(process.env.PUBLIC_URL).trim().replace(/\/+$/, '');
+    }
+    const host =
+      process.env.HOST && process.env.HOST !== '0.0.0.0' ? process.env.HOST : 'localhost';
+    return `http://${host}:${process.env.PORT || 3000}`;
+  }
+
+  function rememberIssueMessage(dbApi, messageId, job) {
+    if (!dbApi || typeof dbApi.getAppData !== 'function' || typeof dbApi.setAppData !== 'function') {
+      return;
+    }
+    if (!messageId || !job?.id) return;
+    const map = dbApi.getAppData('telegram_issue_messages', {}) || {};
+    map[String(messageId)] = {
+      jobId: job.id,
+      issueNote: job.issue_note || '',
+      createdAt: new Date().toISOString(),
+    };
+    const entries = Object.entries(map).slice(-50);
+    dbApi.setAppData('telegram_issue_messages', Object.fromEntries(entries));
+  }
+
+  async function sendIssueAlert(job, dbApi = null) {
     if (!isConfigured()) {
       return { sent: false, reason: 'Telegram not configured' };
     }
 
     const text = [
       `⚠️ Paused on issue (not canceled): ${job.title} — ${job.company}`,
+      `Job ID: #${job.id}`,
       `Issue: ${job.issue_note || 'Needs user attention'}`,
       `URL: ${job.url}`,
-      `Resolve in dashboard: http://localhost:${process.env.PORT || 3000}`,
+      `Reply to this message with your answer (or send /resolve ${job.id} <answer>), or open: ${getDashboardBaseUrl()}`,
     ].join('\n');
 
     const result = await callJson('sendMessage', {
       chat_id: String(chatId),
       text,
     });
+    rememberIssueMessage(dbApi, result?.message_id, job);
     return { sent: true, messageId: result.message_id };
+  }
+
+  function extractSingleQuestionPattern(issueNote = '') {
+    const match = String(issueNote).match(/^Unknown required question:\s*(.+)$/i);
+    return match ? match[1].trim() : '';
+  }
+
+  async function handleMessageReply(dbApi, message, { onNotify } = {}) {
+    const senderChatId = String(message?.chat?.id ?? '');
+    if (String(chatId) && senderChatId && senderChatId !== String(chatId)) {
+      return { handled: false, reason: 'Unauthorized chat' };
+    }
+
+    const text = String(message?.text || '').trim();
+    if (!text) return { handled: false, reason: 'Empty message' };
+
+    let jobId = null;
+    let resolution = text;
+    let issueNote = '';
+
+    const cmdMatch = text.match(/^\/resolve\s+#?(\d+)\s+(.+)$/i);
+    if (cmdMatch) {
+      jobId = Number(cmdMatch[1]);
+      resolution = cmdMatch[2].trim();
+    } else if (message?.reply_to_message?.message_id) {
+      const map =
+        typeof dbApi.getAppData === 'function'
+          ? dbApi.getAppData('telegram_issue_messages', {}) || {}
+          : {};
+      const entry = map[String(message.reply_to_message.message_id)];
+      if (entry?.jobId) {
+        jobId = Number(entry.jobId);
+        issueNote = entry.issueNote || '';
+      } else {
+        const replyText = String(message.reply_to_message.text || '');
+        const idMatch = replyText.match(/Job ID:\s*#?(\d+)/i);
+        if (idMatch) jobId = Number(idMatch[1]);
+      }
+    }
+
+    if (!Number.isInteger(jobId) || jobId <= 0 || !resolution) {
+      return { handled: false, reason: 'No matching paused job referenced' };
+    }
+
+    const existing = dbApi.getJobById(jobId);
+    if (!existing) return { handled: false, reason: `Job ${jobId} not found` };
+    if (existing.status !== JOB_STATUS.PAUSED_ON_ISSUE) {
+      return { handled: false, reason: `Job ${jobId} is ${existing.status}, not PAUSED_ON_ISSUE` };
+    }
+
+    const pattern = extractSingleQuestionPattern(issueNote || existing.issue_note || '');
+    let savedQa = null;
+    if (pattern && typeof dbApi.upsertQa === 'function') {
+      savedQa = dbApi.upsertQa(pattern, resolution);
+    }
+
+    const job = dbApi.transitionJob(jobId, JOB_STATUS.READY_TO_RESUME, {
+      userResolution: resolution,
+      note: `Resolved via Telegram: ${resolution}`,
+    });
+
+    const notification = dbApi.createNotification({
+      type: JOB_STATUS.READY_TO_RESUME,
+      title: `Telegram resolved: ${job.title}`,
+      message: `${job.company} — ${resolution}`,
+      jobId: job.id,
+    });
+    onNotify?.(notification);
+
+    await callJson('sendMessage', {
+      chat_id: String(chatId),
+      text: `✅ Job #${job.id} (${job.title}) set to READY_TO_RESUME.${savedQa ? ` Saved to Q&A memory ("${pattern}").` : ''}`,
+    }).catch((err) => {
+      console.error('[Telegram] Confirmation reply failed:', err.message);
+    });
+
+    return { handled: true, job, savedQa };
   }
 
   async function handleCallbackQuery(dbApi, callbackQuery, { onNotify } = {}) {
@@ -177,7 +280,11 @@ export function createTelegramClient(options = {}) {
     }
 
     let running = true;
-    let offset = 0;
+    const savedOffset =
+      typeof dbApi?.getAppData === 'function'
+        ? Number(dbApi.getAppData('telegram_offset', 0))
+        : 0;
+    let offset = Number.isFinite(savedOffset) && savedOffset > 0 ? savedOffset : 0;
 
     (async function pollLoop() {
       while (running) {
@@ -185,13 +292,21 @@ export function createTelegramClient(options = {}) {
           const updates = await callJson('getUpdates', {
             offset,
             timeout: 20,
-            allowed_updates: ['callback_query'],
+            allowed_updates: ['callback_query', 'message'],
           });
 
           for (const update of updates) {
-            offset = Math.max(offset, update.update_id + 1);
+            const nextOffset = Math.max(offset, update.update_id + 1);
+            if (nextOffset !== offset) {
+              offset = nextOffset;
+              if (typeof dbApi?.setAppData === 'function') {
+                dbApi.setAppData('telegram_offset', offset);
+              }
+            }
             if (update.callback_query) {
               await handleCallbackQuery(dbApi, update.callback_query, { onNotify });
+            } else if (update.message) {
+              await handleMessageReply(dbApi, update.message, { onNotify });
             }
           }
         } catch (err) {
@@ -215,6 +330,7 @@ export function createTelegramClient(options = {}) {
     sendJobForApproval,
     sendIssueAlert,
     handleCallbackQuery,
+    handleMessageReply,
     startPoller,
   };
 }

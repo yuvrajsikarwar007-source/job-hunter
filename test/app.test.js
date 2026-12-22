@@ -13,8 +13,10 @@ import {
   refineWithLlmFallback,
   stripPiiForLlm,
   tailorJob,
+  fetchMissingJobDescription,
+  renderResumePdf,
 } from '../src/tailor.js';
-import { applyToJob, verifySubmission, resolveFieldValue, resolveChromePath } from '../src/applier.js';
+import { applyToJob, runApprovedQueue, verifySubmission, resolveFieldValue, resolveChromePath } from '../src/applier.js';
 import http from 'node:http';
 
 function startTestServer(dbApi, options = {}) {
@@ -907,5 +909,292 @@ test('db upgrade: DISCOVERED -> AWAITING_APPROVAL on tailor, longest-match QA + 
     await server.close();
     dbApi.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('form filling: radio, checkbox, combobox, cover letter matching, and daily rate limit', async () => {
+  const dbApi = createDatabase(':memory:');
+  try {
+    assert.equal(
+      resolveFieldValue(
+        { label: 'Why do you want to join Acme?' },
+        {},
+        dbApi,
+        { cover_letter: 'My Python and FastAPI projects align closely with Acme.' }
+      ),
+      'My Python and FastAPI projects align closely with Acme.'
+    );
+
+    // Fill daily limit with 1 submitted job today -> live runApprovedQueue skips cleanly
+    const j1 = dbApi.insertJob({
+      url: 'https://jobs.example/done-today',
+      source: 'Manual',
+      company: 'Acme',
+      title: 'Role 1',
+      status: JOB_STATUS.APPROVED,
+    });
+    dbApi.transitionJob(j1.id, JOB_STATUS.SUBMITTED, { note: 'Submitted earlier today' });
+
+    const j2 = dbApi.insertJob({
+      url: 'https://jobs.example/waiting',
+      source: 'Manual',
+      company: 'Beta',
+      title: 'Role 2',
+      status: JOB_STATUS.APPROVED,
+    });
+
+    const capped = await runApprovedQueue(dbApi, { dryRun: false, dailyLimit: 1 });
+    assert.equal(capped.processed, 0);
+    assert.equal(capped.skippedForDailyLimit, true);
+    assert.equal(capped.submittedToday, 1);
+    assert.equal(dbApi.getJobById(j2.id).status, JOB_STATUS.APPROVED);
+  } finally {
+    dbApi.close();
+  }
+
+  // Real Playwright test for radio, checkbox, and combobox controls if Chrome exists
+  if (!resolveChromePath()) return;
+  const db2 = createDatabase(':memory:');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-apply-controls-'));
+  const formServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`
+      <html><body>
+        <form id="application_form">
+          <fieldset>
+            <legend>Work Authorization *</legend>
+            <label><input type="radio" name="work_auth" value="Yes" required /> Yes</label>
+            <label><input type="radio" name="work_auth" value="No" /> No</label>
+          </fieldset>
+          <label><input type="checkbox" name="terms" id="terms" required /> I agree to work authorization terms *</label>
+          <label for="loc">Location *</label>
+          <input id="loc" name="location" role="combobox" aria-autocomplete="list" required />
+          <div role="option">Jaipur, Rajasthan</div>
+          <button type="submit">Submit</button>
+        </form>
+      </body></html>
+    `);
+  });
+  await new Promise((resolve) => formServer.listen(0, '127.0.0.1', resolve));
+  const formPort = formServer.address().port;
+
+  try {
+    const job = db2.insertJob({
+      url: `http://127.0.0.1:${formPort}/apply`,
+      source: 'Manual',
+      company: 'Controls Co',
+      title: 'Engineer',
+      status: JOB_STATUS.APPROVED,
+    });
+    db2.upsertQa('terms', 'Yes');
+    const result = await applyToJob(db2, job.id, {
+      dryRun: true,
+      screenshotsDir: tempRoot,
+      userDataDir: path.join(tempRoot, 'profile'),
+      profile: { workAuthorization: 'Yes', location: 'Jaipur, Rajasthan' },
+    });
+    assert.equal(result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.match(result.issueNote, /Dry-run filled 3 field\(s\)/);
+  } finally {
+    await new Promise((resolve) => formServer.close(resolve));
+    db2.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('discovery & tailoring: skill weights, company+title dedup, Ashby/Workable/SmartRecruiters, Lever JD, bullets/coverLetter, 1-page PDF', async () => {
+  const dbApi = createDatabase(':memory:');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'job-tailor-adv-'));
+  try {
+    const filters = { includeKeywords: ['engineer'], excludeKeywords: [], locations: ['remote'] };
+    const low = evaluateJob(
+      { title: 'Software Engineer', location: 'Remote', description: 'Ruby and Perl' },
+      filters,
+      { resumeSkills: ['Python', 'FastAPI', 'React'] }
+    );
+    const high = evaluateJob(
+      { title: 'Software Engineer', location: 'Remote', description: 'Python, FastAPI, and React' },
+      filters,
+      { resumeSkills: ['Python', 'FastAPI', 'React'] }
+    );
+    assert.ok(high.score > low.score);
+
+    // Cross-source (company, title) deduplication
+    const first = dbApi.insertJob({
+      url: 'https://remotive.com/jobs/1',
+      source: 'Remotive',
+      company: 'Acme Inc.',
+      title: 'Backend Engineer',
+    });
+    const dup = dbApi.insertJob({
+      url: 'https://boards.greenhouse.io/acme/jobs/999',
+      source: 'Greenhouse',
+      company: 'acme inc',
+      title: 'Backend Engineer!',
+    });
+    assert.equal(first.inserted, true);
+    assert.equal(dup.inserted, false);
+    assert.equal(dup.reason, 'duplicate_company_title');
+
+    // Ashby, Workable, SmartRecruiters collectors
+    const multiConfig = {
+      filters: { includeKeywords: ['python'], excludeKeywords: [], locations: ['remote'] },
+      sources: [
+        { name: 'Ashby Test', type: 'ashby', board: 'acme', company: 'AshbyCo', enabled: true },
+        { name: 'Workable Test', type: 'workable', account: 'acme', company: 'WorkableCo', enabled: true },
+        { name: 'SR Test', type: 'smartrecruiters', companyId: 'acme', enabled: true },
+      ],
+    };
+    const mockFetch = async (url) => {
+      if (url.includes('ashbyhq.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            jobs: [{ id: 'a1', title: 'Python Dev', isRemote: true, jobUrl: 'https://jobs.ashbyhq.com/acme/a1', descriptionPlain: 'Python APIs' }],
+          }),
+        };
+      }
+      if (url.includes('workable.com')) {
+        return {
+          ok: true,
+          json: async () => ({
+            jobs: [{ title: 'Python Backend', telecommuting: true, url: 'https://apply.workable.com/acme/j/1', description: 'Python services' }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          content: [{ id: 'sr1', name: 'Python Engineer', company: { name: 'SRCo' }, location: { remote: true }, jobAd: { sections: { jobDescription: { text: 'Python stack' } } } }],
+        }),
+      };
+    };
+    const col = await collectJobs(dbApi, { config: multiConfig, fetchImpl: mockFetch, resumeSkills: ['Python'] });
+    assert.equal(col.inserted, 3);
+
+    // Lever missing JD fetch
+    const leverDesc = await fetchMissingJobDescription(
+      { url: 'https://jobs.lever.co/acme/12345678-abcd-ef01-2345-6789abcdef01', description: '' },
+      async () => ({ ok: true, json: async () => ({ descriptionPlain: 'Full Lever description about Python and FastAPI backend services.' }) })
+    );
+    assert.match(leverDesc, /Full Lever description/);
+
+    // LLM bullet rewriting + coverLetter
+    const baseTailored = {
+      name: 'Jane Doe',
+      summary: 'Python engineer.',
+      skills: ['Python', 'FastAPI'],
+      experience: [{ role: 'Dev', company: 'Co', bullets: [{ text: 'Built APIs in Python.' }] }],
+      tailorSummary: 'base',
+    };
+    const refined = await refineWithLlmFallback(baseTailored, { title: 'Backend Dev', company: 'Acme', description: 'Python' }, {
+      providers: [{ name: 'gemini', model: 'gemini-3.1-flash-lite', apiKey: 'k', url: 'https://example.test/chat/completions' }],
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                summary: 'Focused Python engineer.',
+                tailorSummary: 'Tightened for Acme.',
+                bullets: ['Architected and built APIs in Python.'],
+                coverLetter: 'My Python and FastAPI work matches Acme closely.',
+              }),
+            },
+          }],
+        }),
+      }),
+    });
+    assert.equal(refined.tailored.experience[0].bullets[0].text, 'Architected and built APIs in Python.');
+    assert.match(refined.tailored.coverLetter, /matches Acme/);
+
+    // 1-page PDF overflow guardrail shrinks long resume automatically
+    const longBullet = 'Built scalable Python backend services and optimized SQL queries across distributed systems for real-time workloads. '.repeat(4);
+    const bigResume = {
+      name: 'Overflow Candidate',
+      headline: 'Software Engineer',
+      email: 'a@b.com',
+      phone: '1234567890',
+      location: 'Remote',
+      links: ['github.com/test'],
+      summary: longBullet,
+      skills: ['Python', 'FastAPI', 'React', 'SQL', 'Docker', 'AWS', 'Node.js', 'TypeScript'],
+      experience: [
+        { role: 'Engineer', company: 'Co 1', period: '2024', bullets: [{ text: longBullet }, { text: longBullet }, { text: longBullet }] },
+        { role: 'Intern', company: 'Co 2', period: '2023', bullets: [{ text: longBullet }, { text: longBullet }, { text: longBullet }] },
+      ],
+      projects: [
+        { name: 'Proj 1', tech: 'Python', bullets: [{ text: longBullet }, { text: longBullet }] },
+        { name: 'Proj 2', tech: 'FastAPI', bullets: [{ text: longBullet }] },
+      ],
+      education: [{ degree: 'B.Tech', institution: 'Uni', period: '2022-2026' }],
+      certifications: ['Cert 1', 'Cert 2'],
+    };
+    const pdfOut = await renderResumePdf(bigResume, path.join(tempRoot, 'big.pdf'));
+    assert.equal(pdfOut.pages, 1);
+    assert.notEqual(pdfOut.layout, 'normal');
+  } finally {
+    dbApi.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Telegram reply-to-resolve, match-score sorting, and Basic Auth middleware', async () => {
+  const dbApi = createDatabase(':memory:');
+  const sentMessages = [];
+  const telegram = createTelegramClient({
+    token: 'tok',
+    chatId: '777',
+    fetchImpl: async (url, init) => {
+      sentMessages.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 55 } }) };
+    },
+  });
+
+  const server = await startTestServer(dbApi, {
+    telegram,
+    auth: { user: 'admin', password: 'secret' },
+  });
+
+  try {
+    // 1. /api/health stays open; protected routes require Basic Auth
+    const health = await fetch(`${server.baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+
+    const unauth = await fetch(`${server.baseUrl}/api/jobs`);
+    assert.equal(unauth.status, 401);
+
+    const authHeader = `Basic ${Buffer.from('admin:secret').toString('base64')}`;
+
+    // 2. Match-score sorting
+    dbApi.insertJob({ url: 'https://a.test/1', source: 'M', company: 'A', title: 'Low', matchScore: 45 });
+    const high = dbApi.insertJob({ url: 'https://a.test/2', source: 'M', company: 'B', title: 'High', matchScore: 95 });
+    const sortedRes = await fetch(`${server.baseUrl}/api/jobs?sort=score`, {
+      headers: { Authorization: authHeader },
+    });
+    assert.equal(sortedRes.status, 200);
+    const { jobs } = await sortedRes.json();
+    assert.equal(jobs[0].title, 'High');
+
+    // 3. Telegram issue alert tracks message_id -> jobId; replying resolves + saves QA memory
+    dbApi.transitionJob(high.id, JOB_STATUS.APPROVED);
+    const pausedJob = dbApi.transitionJob(high.id, JOB_STATUS.PAUSED_ON_ISSUE, {
+      issueNote: 'Unknown required question: Notice period?',
+    });
+    const alert = await telegram.sendIssueAlert(pausedJob, dbApi);
+    assert.equal(alert.sent, true);
+
+    const replyRes = await telegram.handleMessageReply(dbApi, {
+      chat: { id: 777 },
+      text: '15 days',
+      reply_to_message: { message_id: alert.messageId },
+    });
+    assert.equal(replyRes.handled, true);
+    assert.equal(dbApi.getJobById(high.id).status, JOB_STATUS.READY_TO_RESUME);
+    assert.equal(dbApi.findQaAnswer('What is your notice period?'), '15 days');
+    assert.ok(sentMessages.some((m) => m.body.text?.includes('READY_TO_RESUME')));
+  } finally {
+    await server.close();
+    dbApi.close();
   }
 });

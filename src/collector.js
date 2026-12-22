@@ -69,12 +69,15 @@ function matchesKeyword(text, keyword) {
 }
 
 /**
- * Score and filter a normalized job against configured include/exclude keywords and locations.
+ * Score and filter a normalized job against configured include/exclude keywords, locations, and optional resume skills.
  */
-export function evaluateJob(job, filters = {}) {
+export function evaluateJob(job, filters = {}, options = {}) {
   const includeKeywords = (filters.includeKeywords || []).map((k) => k.toLowerCase());
   const excludeKeywords = (filters.excludeKeywords || []).map((k) => k.toLowerCase());
   const locations = (filters.locations || []).map((l) => l.toLowerCase());
+  const resumeSkills = (options.resumeSkills || filters.resumeSkills || []).map((s) =>
+    String(s).toLowerCase()
+  );
 
   const titleLower = job.title.toLowerCase();
   const bodyLower = `${job.title} ${job.description}`.toLowerCase();
@@ -82,7 +85,7 @@ export function evaluateJob(job, filters = {}) {
 
   for (const blocked of excludeKeywords) {
     if (blocked && matchesKeyword(titleLower, blocked)) {
-      return { accepted: false, reason: `Excluded keyword: ${blocked}`, score: 0 };
+      return { accepted: false, reason: `Excluded keyword: ${blocked}`, score: 0, matchedSkills: [] };
     }
   }
 
@@ -95,11 +98,11 @@ export function evaluateJob(job, filters = {}) {
   }
 
   if (includeKeywords.length > 0 && matchedIncludes === 0) {
-    return { accepted: false, reason: 'No include keywords matched', score: 0 };
+    return { accepted: false, reason: 'No include keywords matched', score: 0, matchedSkills: [] };
   }
 
   if (filters.requireTitleMatch && includeKeywords.length > 0 && titleMatches === 0) {
-    return { accepted: false, reason: 'No include keywords matched in job title', score: 0 };
+    return { accepted: false, reason: 'No include keywords matched in job title', score: 0, matchedSkills: [] };
   }
 
   const locationMatched =
@@ -107,12 +110,22 @@ export function evaluateJob(job, filters = {}) {
     locations.some((loc) => loc && locationLower.includes(loc));
 
   if (!locationMatched) {
-    return { accepted: false, reason: `Location mismatch: ${job.location}`, score: 0 };
+    return { accepted: false, reason: `Location mismatch: ${job.location}`, score: 0, matchedSkills: [] };
   }
 
-  const score = Math.min(100, 40 + matchedIncludes * 15 + (titleMatches > 0 ? 20 : 0));
+  const matchedSkills = [];
+  for (const skill of resumeSkills) {
+    if (skill && matchesKeyword(bodyLower, skill)) {
+      matchedSkills.push(skill);
+    }
+  }
+  const skillBonus = Math.min(25, matchedSkills.length * 5);
+  const score = Math.min(
+    100,
+    35 + matchedIncludes * 12 + (titleMatches > 0 ? 15 : 0) + skillBonus
+  );
 
-  return { accepted: true, reason: 'Matched', score };
+  return { accepted: true, reason: 'Matched', score, matchedSkills };
 }
 
 async function fetchJson(url, fetchImpl) {
@@ -165,7 +178,73 @@ async function fetchSourceJobs(source, fetchImpl) {
     }));
   }
 
+  if (source.type === 'ashby') {
+    const board = source.board || source.boardName;
+    const url = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(board)}?includeCompensation=true`;
+    const data = await fetchJson(url, fetchImpl);
+    return (data.jobs || []).map((item) => ({
+      url: item.jobUrl || item.applyUrl,
+      source: source.name,
+      company: source.company || board,
+      title: item.title || 'Untitled Role',
+      location:
+        item.location ||
+        (item.isRemote ? 'Remote' : '') ||
+        (Array.isArray(item.secondaryLocations)
+          ? item.secondaryLocations.map((l) => l.location).filter(Boolean).join(', ')
+          : ''),
+      description: stripHtml(item.descriptionPlain || item.descriptionHtml || '').slice(0, 4000),
+    }));
+  }
+
+  if (source.type === 'workable') {
+    const account = source.account || source.subdomain;
+    const url = `https://apply.workable.com/api/v1/widget/accounts/${encodeURIComponent(account)}`;
+    const data = await fetchJson(url, fetchImpl);
+    return (data.jobs || []).map((item) => ({
+      url: item.url || item.shortlink,
+      source: source.name,
+      company: source.company || account,
+      title: item.title || 'Untitled Role',
+      location: [item.city, item.state, item.country].filter(Boolean).join(', ') || (item.telecommuting ? 'Remote' : ''),
+      description: stripHtml(item.description || '').slice(0, 4000),
+    }));
+  }
+
+  if (source.type === 'smartrecruiters') {
+    const companyId = source.companyId || source.company;
+    const url = `https://api.smartrecruiters.com/v1/companies/${encodeURIComponent(companyId)}/postings?limit=50`;
+    const data = await fetchJson(url, fetchImpl);
+    return (data.content || []).map((item) => ({
+      url:
+        item.ref?.replace('api.smartrecruiters.com/v1/companies', 'jobs.smartrecruiters.com') ||
+        `https://jobs.smartrecruiters.com/${encodeURIComponent(companyId)}/${encodeURIComponent(item.id || '')}`,
+      source: source.name,
+      company: item.company?.name || companyId,
+      title: item.name || 'Untitled Role',
+      location: [item.location?.city, item.location?.region, item.location?.country]
+        .filter(Boolean)
+        .join(', ') || (item.location?.remote ? 'Remote' : ''),
+      description: stripHtml(item.jobAd?.sections?.jobDescription?.text || '').slice(0, 4000),
+    }));
+  }
+
   throw new Error(`Unsupported source type: ${source.type}`);
+}
+
+function loadResumeSkillsForScoring(dbApi, options = {}) {
+  if (Array.isArray(options.resumeSkills)) return options.resumeSkills;
+  if (dbApi && typeof dbApi.getAppData === 'function') {
+    const stored = dbApi.getAppData('master_resume');
+    if (Array.isArray(stored?.skills)) return stored.skills;
+  }
+  try {
+    const resumePath = path.resolve(__dirname, '../config/master_resume.json');
+    const parsed = JSON.parse(fs.readFileSync(resumePath, 'utf-8'));
+    return Array.isArray(parsed?.skills) ? parsed.skills : [];
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -175,6 +254,7 @@ export async function collectJobs(dbApi, options = {}) {
   const config = options.config || loadSourcesConfig(options.configPath);
   const fetchImpl = options.fetchImpl || fetch;
   const enabledSources = (config.sources || []).filter((s) => s.enabled);
+  const resumeSkills = loadResumeSkillsForScoring(dbApi, options);
 
   const summary = {
     sourcesChecked: enabledSources.length,
@@ -200,7 +280,7 @@ export async function collectJobs(dbApi, options = {}) {
         if (insertedFromSource >= maxNew) break;
         const normalizedUrl = normalizeJobUrl(job.url);
         if (!normalizedUrl) continue;
-        const evaluation = evaluateJob(job, config.filters);
+        const evaluation = evaluateJob(job, config.filters, { resumeSkills });
         if (!evaluation.accepted) continue;
 
         summary.matched += 1;

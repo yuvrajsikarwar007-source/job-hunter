@@ -241,6 +241,10 @@
 
     <div class="toolbar">
       <input id="searchInput" class="search" type="search" placeholder="Search by role, company, or location..." />
+      <select id="sortSelect" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:0.875rem">
+        <option value="recent">Sort: Most Recent</option>
+        <option value="score">Sort: Highest Match Score</option>
+      </select>
       <button id="refreshBtn">Refresh</button>
     </div>
 
@@ -331,6 +335,7 @@
 
     let activeStatus = '';
     let searchQuery = '';
+    let sortMode = 'recent';
 
     function showToast(msg, urgent = false) {
       const el = document.getElementById('toast');
@@ -490,6 +495,7 @@
       const params = new URLSearchParams();
       if (activeStatus) params.set('status', activeStatus);
       if (searchQuery) params.set('search', searchQuery);
+      if (sortMode && sortMode !== 'recent') params.set('sort', sortMode);
       const data = await api(`/api/jobs?${params.toString()}`);
       renderTabs(data.stats);
       renderJobs(data.jobs);
@@ -559,6 +565,7 @@
       document.getElementById('detailContent').innerHTML = `
         <h3 style="margin-top:0">${escapeHtml(job.title)} — ${escapeHtml(job.company)}</h3>
         <div class="meta">${escapeHtml(job.location)} • Status: ${escapeHtml(job.status)}</div>
+        ${job.cover_letter ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)"><div class="meta" style="font-weight:600;margin-bottom:4px">Cover Letter / Why this company</div><div style="font-size:0.86rem;color:#e2e8f0">${escapeHtml(job.cover_letter)}</div></div>` : ''}
         <p style="white-space:pre-wrap;max-height:240px;overflow:auto;font-size:0.88rem;color:#cbd5e1">${escapeHtml(job.description || 'No description stored.')}</p>
         <h4>History</h4>
         <ul class="event-list">${eventsHtml}</ul>
@@ -801,6 +808,11 @@
 
     document.getElementById('searchInput').addEventListener('input', (e) => {
       searchQuery = e.target.value;
+      loadJobs();
+    });
+
+    document.getElementById('sortSelect').addEventListener('change', (e) => {
+      sortMode = e.target.value;
       loadJobs();
     });
 

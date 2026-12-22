@@ -54,6 +54,30 @@
       "site": "netflix",
       "maxNew": 15,
       "enabled": false
+    },
+    {
+      "name": "Ashby Example (Linear)",
+      "type": "ashby",
+      "board": "linear",
+      "company": "Linear",
+      "maxNew": 15,
+      "enabled": false
+    },
+    {
+      "name": "Workable Example (replace account slug)",
+      "type": "workable",
+      "account": "example-company",
+      "company": "Example Company",
+      "maxNew": 15,
+      "enabled": false
+    },
+    {
+      "name": "SmartRecruiters Example (replace companyId)",
+      "type": "smartrecruiters",
+      "companyId": "example-company",
+      "company": "Example Company",
+      "maxNew": 15,
+      "enabled": false
     }
   ]
 }

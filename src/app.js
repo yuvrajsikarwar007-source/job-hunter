@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
@@ -27,6 +28,39 @@ function handleTransitionError(err, res) {
     return res.status(409).json({ error: err.message });
   }
   return res.status(500).json({ error: err.message });
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createBasicAuthMiddleware({ user, password }) {
+  return (req, res, next) => {
+    if (req.path === '/api/health') return next();
+    const header = String(req.headers.authorization || '');
+    if (!header.startsWith('Basic ')) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Job Hunter"');
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    let decoded = '';
+    try {
+      decoded = Buffer.from(header.slice(6), 'base64').toString('utf-8');
+    } catch {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Job Hunter"');
+      return res.status(401).json({ error: 'Invalid Authorization header' });
+    }
+    const sepIdx = decoded.indexOf(':');
+    const reqUser = sepIdx >= 0 ? decoded.slice(0, sepIdx) : '';
+    const reqPass = sepIdx >= 0 ? decoded.slice(sepIdx + 1) : '';
+    if (!safeEqual(reqUser, user) || !safeEqual(reqPass, password)) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Job Hunter"');
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+    return next();
+  };
 }
 
 /**
@@ -58,17 +92,31 @@ export function createApp(dbApi, options = {}) {
     });
 
   app.use(express.json());
+
+  const authUser = options.auth?.user ?? process.env.DASHBOARD_USER ?? 'admin';
+  const authPassword = options.auth?.password ?? process.env.DASHBOARD_PASSWORD ?? '';
+  if (String(authPassword).trim()) {
+    app.use(createBasicAuthMiddleware({ user: authUser, password: String(authPassword) }));
+  }
+
   app.use(express.static(PUBLIC_DIR));
   const screenshotsDir = options.applierOptions?.screenshotsDir || DEFAULT_SCREENSHOTS_DIR;
   app.use('/screenshots', express.static(screenshotsDir));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, stats: dbApi.getStats() });
+    res.json({
+      ok: true,
+      stats: dbApi.getStats(),
+      submittedToday:
+        typeof dbApi.countSubmittedToday === 'function' ? dbApi.countSubmittedToday() : 0,
+      dailyLimit: Math.max(1, Number(process.env.DAILY_APPLY_LIMIT) || 5),
+    });
   });
 
   app.get('/api/jobs', (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const sort = req.query.sort === 'score' ? 'score' : 'recent';
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
     const offset = Math.max(0, Number(req.query.offset) || 0);
 
@@ -76,7 +124,7 @@ export function createApp(dbApi, options = {}) {
       return res.status(400).json({ error: `Unknown status: ${status}` });
     }
 
-    const jobs = dbApi.listJobs({ status, search, limit, offset });
+    const jobs = dbApi.listJobs({ status, search, sort, limit, offset });
     const stats = dbApi.getStats();
     res.json({ jobs, stats });
   });
@@ -189,7 +237,7 @@ export function createApp(dbApi, options = {}) {
       });
       emitNotification(notification);
       if (telegram.isConfigured()) {
-        telegram.sendIssueAlert(job).catch((err) => {
+        telegram.sendIssueAlert(job, dbApi).catch((err) => {
           console.error(`[Telegram] Issue alert failed for job ${job.id}:`, err.message);
         });
       }
@@ -344,7 +392,7 @@ export function createApp(dbApi, options = {}) {
   const handleApplyNotify = ({ job, notification }) => {
     emitNotification(notification);
     if (job?.status === JOB_STATUS.PAUSED_ON_ISSUE && telegram.isConfigured()) {
-      telegram.sendIssueAlert(job).catch((err) => {
+      telegram.sendIssueAlert(job, dbApi).catch((err) => {
         console.error(`[Telegram] Issue alert failed for job ${job.id}:`, err.message);
       });
     }

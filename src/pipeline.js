@@ -92,7 +92,7 @@ export function createPipelineRunner(dbApi, options = {}) {
         onNotify: ({ job, notification }) => {
           emit(notification);
           if (job?.status === 'PAUSED_ON_ISSUE' && telegram?.isConfigured?.()) {
-            telegram.sendIssueAlert(job).catch((err) => {
+            telegram.sendIssueAlert(job, dbApi).catch((err) => {
               console.error(`[Pipeline] Telegram issue alert failed for job ${job.id}:`, err.message);
             });
           }

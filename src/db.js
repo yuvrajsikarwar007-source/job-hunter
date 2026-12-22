@@ -50,6 +50,7 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       match_score INTEGER DEFAULT NULL,
       resume_path TEXT DEFAULT NULL,
       tailor_summary TEXT DEFAULT NULL,
+      cover_letter TEXT DEFAULT NULL,
       status TEXT NOT NULL DEFAULT 'DISCOVERED',
       issue_note TEXT DEFAULT NULL,
       user_resolution TEXT DEFAULT NULL,
@@ -100,6 +101,20 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
   if (!jobColumns.some((col) => col.name === 'tailor_summary')) {
     db.exec(`ALTER TABLE jobs ADD COLUMN tailor_summary TEXT DEFAULT NULL;`);
   }
+  if (!jobColumns.some((col) => col.name === 'cover_letter')) {
+    db.exec(`ALTER TABLE jobs ADD COLUMN cover_letter TEXT DEFAULT NULL;`);
+  }
+
+  function normalizeIdentityPart(value = '') {
+    return String(value || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  const findByCompanyTitleStmt = db.prepare(
+    `SELECT id, company, title FROM jobs WHERE lower(company) = lower(?) AND lower(title) = lower(?) LIMIT 1`
+  );
 
   const insertJobStmt = db.prepare(`
     INSERT OR IGNORE INTO jobs (url, source, company, title, location, description, match_score, status)
@@ -113,6 +128,26 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
 
   const getJobStmt = db.prepare(`SELECT * FROM jobs WHERE id = ?`);
 
+  function findDuplicateByCompanyTitle(company, title) {
+    const normCompany = normalizeIdentityPart(company);
+    const normTitle = normalizeIdentityPart(title);
+    if (!normCompany || !normTitle) return null;
+
+    const exact = findByCompanyTitleStmt.get(company.trim(), title.trim());
+    if (exact) return exact;
+
+    const candidates = db
+      .prepare(`SELECT id, company, title FROM jobs WHERE lower(company) LIKE ?`)
+      .all(`%${normCompany.split(' ')[0]}%`);
+    return (
+      candidates.find(
+        (row) =>
+          normalizeIdentityPart(row.company) === normCompany &&
+          normalizeIdentityPart(row.title) === normTitle
+      ) || null
+    );
+  }
+
   function insertJob({
     url,
     source,
@@ -122,7 +157,12 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     description = '',
     matchScore = null,
     status = JOB_STATUS.AWAITING_APPROVAL,
+    dedupeCompanyTitle = true,
   }) {
+    if (dedupeCompanyTitle && findDuplicateByCompanyTitle(company, title)) {
+      return { inserted: false, id: null, reason: 'duplicate_company_title' };
+    }
+
     const result = insertJobStmt.run(
       url,
       source,
@@ -135,7 +175,7 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     );
 
     if (result.changes === 0) {
-      return { inserted: false, id: null };
+      return { inserted: false, id: null, reason: 'duplicate_url' };
     }
 
     const id = Number(result.lastInsertRowid);
@@ -152,7 +192,7 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     return { ...job, events };
   }
 
-  function listJobs({ status = '', search = '', limit = 50, offset = 0 } = {}) {
+  function listJobs({ status = '', search = '', sort = 'recent', limit = 50, offset = 0 } = {}) {
     const clauses = [];
     const params = [];
 
@@ -168,13 +208,17 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     }
 
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBy =
+      sort === 'score'
+        ? 'COALESCE(match_score, -1) DESC, updated_at DESC, id DESC'
+        : 'updated_at DESC, id DESC';
     const rows = db
       .prepare(
-        `SELECT id, url, source, company, title, location, match_score, resume_path, tailor_summary, status,
+        `SELECT id, url, source, company, title, location, match_score, resume_path, tailor_summary, cover_letter, status,
                 issue_note, user_resolution, screenshot_path, created_at, updated_at
          FROM jobs
          ${where}
-         ORDER BY updated_at DESC, id DESC
+         ORDER BY ${orderBy}
          LIMIT ? OFFSET ?`
       )
       .all(...params, limit, offset);
@@ -370,7 +414,7 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     return listNotifications();
   }
 
-  function setJobResume(id, { resumePath, tailorSummary, description = null }) {
+  function setJobResume(id, { resumePath, tailorSummary, coverLetter = null, description = null }) {
     const existing = getJobStmt.get(id);
     if (!existing) {
       const err = new Error(`Job ${id} not found`);
@@ -382,18 +426,34 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       description && (!existing.description || existing.description.length < 40)
         ? description
         : existing.description;
+    const nextCoverLetter =
+      coverLetter !== null && coverLetter !== undefined && String(coverLetter).trim() !== ''
+        ? String(coverLetter).trim()
+        : existing.cover_letter;
 
     db.prepare(
       `UPDATE jobs
        SET resume_path = ?,
            tailor_summary = ?,
+           cover_letter = ?,
            description = ?,
            updated_at = datetime('now')
        WHERE id = ?`
-    ).run(resumePath, tailorSummary, nextDescription, id);
+    ).run(resumePath, tailorSummary, nextCoverLetter, nextDescription, id);
 
     insertEventStmt.run(id, existing.status, existing.status, `Resume tailored: ${tailorSummary}`);
     return getJobById(id);
+  }
+
+  function countSubmittedToday() {
+    const row = db
+      .prepare(
+        `SELECT COUNT(DISTINCT job_id) AS count
+         FROM job_events
+         WHERE to_status = ? AND date(created_at) = date('now')`
+      )
+      .get(JOB_STATUS.SUBMITTED);
+    return Number(row?.count || 0);
   }
 
   function listUntailoredPendingJobs(limit = 20) {
@@ -456,6 +516,7 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
     listQa,
     deleteQa,
     findQaAnswer,
+    countSubmittedToday,
     getAppData,
     setAppData,
     backupDatabase,
