@@ -112,6 +112,13 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
       .trim();
   }
 
+  function normalizeCompanyName(company = '') {
+    return normalizeIdentityPart(company)
+      .replace(/\b(inc|incorporated|llc|llp|ltd|limited|pvt|private|corp|corporation|co|company)\b/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   const findByCompanyTitleStmt = db.prepare(
     `SELECT id, company, title FROM jobs WHERE lower(company) = lower(?) AND lower(title) = lower(?) LIMIT 1`
   );
@@ -129,20 +136,21 @@ export function createDatabase(dbPath = process.env.DB_PATH || DEFAULT_DB_PATH) 
   const getJobStmt = db.prepare(`SELECT * FROM jobs WHERE id = ?`);
 
   function findDuplicateByCompanyTitle(company, title) {
-    const normCompany = normalizeIdentityPart(company);
+    const normCompany = normalizeCompanyName(company);
     const normTitle = normalizeIdentityPart(title);
     if (!normCompany || !normTitle) return null;
 
     const exact = findByCompanyTitleStmt.get(company.trim(), title.trim());
     if (exact) return exact;
 
+    const firstToken = normCompany.split(' ')[0];
     const candidates = db
       .prepare(`SELECT id, company, title FROM jobs WHERE lower(company) LIKE ?`)
-      .all(`%${normCompany.split(' ')[0]}%`);
+      .all(`%${firstToken}%`);
     return (
       candidates.find(
         (row) =>
-          normalizeIdentityPart(row.company) === normCompany &&
+          normalizeCompanyName(row.company) === normCompany &&
           normalizeIdentityPart(row.title) === normTitle
       ) || null
     );

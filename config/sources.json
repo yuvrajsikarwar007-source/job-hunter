@@ -49,19 +49,27 @@
       "enabled": true
     },
     {
-      "name": "Lever Example (Netflix)",
+      "name": "Lever (Palantir)",
       "type": "lever",
-      "site": "netflix",
-      "maxNew": 15,
-      "enabled": false
+      "site": "palantir",
+      "maxNew": 10,
+      "enabled": true
     },
     {
-      "name": "Ashby Example (Linear)",
+      "name": "Ashby (Linear)",
       "type": "ashby",
       "board": "linear",
       "company": "Linear",
-      "maxNew": 15,
-      "enabled": false
+      "maxNew": 10,
+      "enabled": true
+    },
+    {
+      "name": "Ashby (Notion)",
+      "type": "ashby",
+      "board": "notion",
+      "company": "Notion",
+      "maxNew": 10,
+      "enabled": true
     },
     {
       "name": "Workable Example (replace account slug)",

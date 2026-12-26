@@ -1027,7 +1027,7 @@ test('discovery & tailoring: skill weights, company+title dedup, Ashby/Workable/
     );
     assert.ok(high.score > low.score);
 
-    // Cross-source (company, title) deduplication
+    // Cross-source (company, title) deduplication (including legal suffixes like Inc. / Pvt. Ltd.)
     const first = dbApi.insertJob({
       url: 'https://remotive.com/jobs/1',
       source: 'Remotive',
@@ -1037,12 +1037,20 @@ test('discovery & tailoring: skill weights, company+title dedup, Ashby/Workable/
     const dup = dbApi.insertJob({
       url: 'https://boards.greenhouse.io/acme/jobs/999',
       source: 'Greenhouse',
-      company: 'acme inc',
+      company: 'Acme',
       title: 'Backend Engineer!',
+    });
+    const dupLtd = dbApi.insertJob({
+      url: 'https://jobs.lever.co/acme/888',
+      source: 'Lever',
+      company: 'Acme Pvt. Ltd.',
+      title: 'Backend Engineer',
     });
     assert.equal(first.inserted, true);
     assert.equal(dup.inserted, false);
     assert.equal(dup.reason, 'duplicate_company_title');
+    assert.equal(dupLtd.inserted, false);
+    assert.equal(dupLtd.reason, 'duplicate_company_title');
 
     // Ashby, Workable, SmartRecruiters collectors
     const multiConfig = {

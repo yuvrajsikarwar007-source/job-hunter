@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JOB_STATUS } from './db.js';
-import { collectJobs } from './collector.js';
+import { collectJobs, normalizeJobUrl } from './collector.js';
 import { tailorJob, tailorPendingJobs, loadMasterResumeFromDbOrFile } from './tailor.js';
 import { createTelegramClient } from './telegram.js';
 import { applyToJob, runApprovedQueue, loadProfileFromDbOrFile } from './applier.js';
@@ -146,7 +146,7 @@ export function createApp(dbApi, options = {}) {
     }
 
     const created = dbApi.insertJob({
-      url: String(url).trim(),
+      url: normalizeJobUrl(String(url).trim()),
       source: 'Manual',
       company: String(company).trim(),
       title: String(title).trim(),
@@ -157,7 +157,11 @@ export function createApp(dbApi, options = {}) {
     });
 
     if (!created.inserted) {
-      return res.status(409).json({ error: 'A job with this URL already exists' });
+      const msg =
+        created.reason === 'duplicate_company_title'
+          ? 'A job with this company and title already exists'
+          : 'A job with this URL already exists';
+      return res.status(409).json({ error: msg, reason: created.reason });
     }
 
     res.status(201).json({ job: dbApi.getJobById(created.id) });
