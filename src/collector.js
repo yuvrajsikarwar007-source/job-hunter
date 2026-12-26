@@ -64,7 +64,7 @@ function escapeRegExp(value) {
 function matchesKeyword(text, keyword) {
   const kw = String(keyword || '').trim().toLowerCase();
   if (!kw) return false;
-  const pattern = new RegExp(`(^|[^a-z0-9])${escapeRegExp(kw)}([^a-z0-9]|$)`, 'i');
+  const pattern = new RegExp(`(^|[^a-z0-9+#])${escapeRegExp(kw)}([^a-z0-9+#]|$)`, 'i');
   return pattern.test(text);
 }
 

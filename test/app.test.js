@@ -620,6 +620,14 @@ test('collector uses word-boundary matching and normalizes tracking params in UR
   );
   assert.equal(reactive.accepted, false);
 
+  // "c" must NOT match inside "C++" or "C#"
+  const cppOnly = evaluateJob(
+    { title: 'C++ Engineer', location: 'Remote', description: 'Modern C++ and STL' },
+    { includeKeywords: ['engineer'], excludeKeywords: [], locations: ['remote'] },
+    { resumeSkills: ['C', 'C++'] }
+  );
+  assert.deepEqual(cppOnly.matchedSkills, ['c++']);
+
   const a = normalizeJobUrl('https://boards.greenhouse.io/acme/jobs/123?gh_jid=123&utm_source=linkedin&gh_src=abc#app');
   const b = normalizeJobUrl('https://boards.greenhouse.io/acme/jobs/123?gh_jid=123&ref=twitter');
   assert.equal(a, 'https://boards.greenhouse.io/acme/jobs/123?gh_jid=123');
