@@ -285,6 +285,30 @@ function parseJsonObject(raw = '') {
   return JSON.parse(unfenced);
 }
 
+function extractNumbers(text = '') {
+  return new Set(
+    (String(text).match(/\d+(?:[.,]\d+)*/g) || []).map((n) => n.replace(/,/g, ''))
+  );
+}
+
+/**
+ * Guardrail for LLM bullet rewrites: rejects rewrites that invent/alter/drop numbers or bloat length.
+ */
+export function isSafeBulletRewrite(original = '', rewritten = '') {
+  const orig = String(original || '').trim();
+  const next = String(rewritten || '').trim();
+  if (!orig || !next) return false;
+  if (next.length > Math.max(280, Math.round(orig.length * 1.8))) return false;
+
+  const origNums = extractNumbers(orig);
+  const nextNums = extractNumbers(next);
+  if (origNums.size !== nextNums.size) return false;
+  for (const num of origNums) {
+    if (!nextNums.has(num)) return false;
+  }
+  return true;
+}
+
 function buildDeterministicCoverLetter(tailored, job) {
   const topSkills = (tailored.skills || []).slice(0, 4).join(', ');
   const rolePart = job.title ? `${job.title} role` : 'open role';
@@ -394,7 +418,12 @@ export async function refineWithLlmFallback(tailored, job, options = {}) {
           ...exp,
           bullets: (exp.bullets || []).map((b) => {
             const rewritten = parsed.bullets[cursor].trim();
+            const originalText = originalBullets[cursor].text;
             cursor += 1;
+            if (!isSafeBulletRewrite(originalText, rewritten)) {
+              console.warn(`[Tailor] Rejected unsafe bullet rewrite from ${provider.name}; keeping original verified bullet.`);
+              return b;
+            }
             return { ...b, text: rewritten };
           }),
         }));
@@ -587,10 +616,11 @@ export async function renderResumePdf(tailored, outputPath) {
   for (const layout of PDF_LAYOUTS) {
     lastResult = await renderPdfWithLayout(tailored, outputPath, layout);
     if (lastResult.pages <= 1) {
-      return lastResult;
+      return { ...lastResult, overflow: false };
     }
   }
-  return lastResult;
+  console.warn(`[Tailor] Warning: ${path.basename(outputPath)} still spans ${lastResult.pages} pages after ultra layout.`);
+  return { ...lastResult, overflow: true };
 }
 
 /**

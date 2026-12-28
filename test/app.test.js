@@ -14,6 +14,7 @@ import {
   stripPiiForLlm,
   tailorJob,
   fetchMissingJobDescription,
+  isSafeBulletRewrite,
   renderResumePdf,
 } from '../src/tailor.js';
 import { applyToJob, runApprovedQueue, verifySubmission, resolveFieldValue, resolveChromePath } from '../src/applier.js';
@@ -1123,6 +1124,24 @@ test('discovery & tailoring: skill weights, company+title dedup, Ashby/Workable/
     });
     assert.equal(refined.tailored.experience[0].bullets[0].text, 'Architected and built APIs in Python.');
     assert.match(refined.tailored.coverLetter, /matches Acme/);
+
+    // Guardrail rejects hallucinated/altered metrics in bullet rewrites
+    assert.equal(
+      isSafeBulletRewrite('Improved rendering performance by 30%.', 'Optimized rendering speed by 30%.'),
+      true
+    );
+    assert.equal(
+      isSafeBulletRewrite('Improved rendering performance by 30%.', 'Boosted rendering performance by 80%.'),
+      false
+    );
+    assert.equal(
+      isSafeBulletRewrite('Improved rendering performance by 30%.', 'Improved rendering performance.'),
+      false
+    );
+    assert.equal(
+      isSafeBulletRewrite('Built APIs.', 'Built APIs serving 100000 users daily.'),
+      false
+    );
 
     // 1-page PDF overflow guardrail shrinks long resume automatically
     const longBullet = 'Built scalable Python backend services and optimized SQL queries across distributed systems for real-time workloads. '.repeat(4);
