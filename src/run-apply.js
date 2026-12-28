@@ -11,7 +11,9 @@ try {
     dryRun,
     onNotify: ({ job }) => {
       if (job.status === 'PAUSED_ON_ISSUE' && telegram.isConfigured()) {
-        telegram.sendIssueAlert(job).catch(() => {});
+        telegram.sendIssueAlert(job, dbApi).catch((err) => {
+          console.error(`[Telegram] Issue alert failed for job ${job.id}:`, err.message);
+        });
       }
     },
   });

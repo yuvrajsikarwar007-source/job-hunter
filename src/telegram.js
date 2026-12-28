@@ -236,7 +236,9 @@ export function createTelegramClient(options = {}) {
         callback_query_id: callbackQuery.id,
         text: err.message.slice(0, 180),
         show_alert: true,
-      }).catch(() => {});
+      }).catch((cbErr) => {
+        console.error(`[Telegram] answerCallbackQuery error alert failed for job ${jobId}:`, cbErr.message);
+      });
       return { handled: false, reason: err.message };
     }
 
@@ -251,7 +253,9 @@ export function createTelegramClient(options = {}) {
     await callJson('answerCallbackQuery', {
       callback_query_id: callbackQuery.id,
       text: action === 'approve' ? 'Approved for applying!' : 'Skipped job.',
-    }).catch(() => {});
+    }).catch((cbErr) => {
+      console.error(`[Telegram] answerCallbackQuery failed for job ${job.id}:`, cbErr.message);
+    });
 
     if (callbackQuery.message?.message_id) {
       await callJson('editMessageReplyMarkup', {
@@ -268,7 +272,9 @@ export function createTelegramClient(options = {}) {
             ],
           ],
         },
-      }).catch(() => {});
+      }).catch((editErr) => {
+        console.error(`[Telegram] editMessageReplyMarkup failed for job ${job.id}:`, editErr.message);
+      });
     }
 
     return { handled: true, job, nextStatus };
