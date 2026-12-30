@@ -425,6 +425,20 @@ export function createApp(dbApi, options = {}) {
         req.body?.dryRun !== undefined
           ? Boolean(req.body.dryRun)
           : process.env.DRY_RUN !== 'false';
+      const dailyLimit = Math.max(
+        1,
+        Number(options.applierOptions?.dailyLimit ?? process.env.DAILY_APPLY_LIMIT) || 5
+      );
+      if (!dryRun && !req.body?.ignoreDailyLimit && typeof dbApi.countSubmittedToday === 'function') {
+        const submittedToday = dbApi.countSubmittedToday();
+        if (submittedToday >= dailyLimit) {
+          return res.status(429).json({
+            error: `Daily application limit reached (${submittedToday}/${dailyLimit}). Try again tomorrow or raise DAILY_APPLY_LIMIT in .env.`,
+            submittedToday,
+            dailyLimit,
+          });
+        }
+      }
       const result = await applyToJob(dbApi, id, {
         ...(options.applierOptions || {}),
         dryRun,

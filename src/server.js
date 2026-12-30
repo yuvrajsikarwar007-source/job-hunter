@@ -94,6 +94,16 @@ if (telegram.isConfigured()) {
   console.log('[Local] Telegram not configured — using local dashboard + macOS notifications');
 }
 
+const isLocalHost = ['127.0.0.1', 'localhost', '::1'].includes(HOST);
+const hasDashboardAuth = Boolean(String(process.env.DASHBOARD_PASSWORD || '').trim());
+if (hasDashboardAuth) {
+  console.log('[Security] Basic Auth enabled for dashboard & API');
+} else if (!isLocalHost) {
+  console.warn(
+    `[Security] WARNING: Server bound to ${HOST} without DASHBOARD_PASSWORD set! Set DASHBOARD_PASSWORD in .env before exposing beyond localhost.`
+  );
+}
+
 const server = app.listen(PORT, HOST, () => {
   console.log(`Job Hunter server running at http://${HOST}:${PORT}`);
   if (process.env.RUN_PIPELINE_ON_START !== 'false') {

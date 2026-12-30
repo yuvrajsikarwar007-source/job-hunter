@@ -417,8 +417,10 @@ test('Week 3: apply endpoint pauses on unknown required question, learns answer,
     });
     assert.equal(dryRun.status, 200);
     const dryPayload = await dryRun.json();
-    assert.equal(dryPayload.result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.equal(dryPayload.result.status, JOB_STATUS.READY_TO_SUBMIT);
     assert.match(dryPayload.result.issueNote, /Dry-run filled 2 field\(s\) \+ uploaded tailored PDF/);
+    assert.equal(dbApi.listRunnableJobs(5, { includeReadyToSubmit: false }).length, 0);
+    assert.equal(dbApi.listRunnableJobs(5, { includeReadyToSubmit: true }).length, 1);
     assert.ok(fakeActions.some((a) => a.type === 'upload'));
     assert.ok(fakeActions.some((a) => a.val === 'GitHub'));
 
@@ -498,7 +500,7 @@ test('Week 3: real Playwright Chrome fills local HTML form, uploads PDF, and cap
     });
     assert.equal(applyRes.status, 200);
     const { result } = await applyRes.json();
-    assert.equal(result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.equal(result.status, JOB_STATUS.READY_TO_SUBMIT);
     assert.match(result.issueNote, /Dry-run filled 2 field\(s\) \+ uploaded tailored PDF/);
     assert.equal(fs.existsSync(result.screenshotPath), true);
     assert.ok(fs.statSync(result.screenshotPath).size > 1000);
@@ -957,6 +959,19 @@ test('form filling: radio, checkbox, combobox, cover letter matching, and daily 
     assert.equal(capped.skippedForDailyLimit, true);
     assert.equal(capped.submittedToday, 1);
     assert.equal(dbApi.getJobById(j2.id).status, JOB_STATUS.APPROVED);
+
+    // Single-job live POST /api/jobs/:id/apply also enforces daily limit (429)
+    const capServer = await startTestServer(dbApi, { applierOptions: { dailyLimit: 1 } });
+    try {
+      const capRes = await fetch(`${capServer.baseUrl}/api/jobs/${j2.id}/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      assert.equal(capRes.status, 429);
+    } finally {
+      await capServer.close();
+    }
   } finally {
     dbApi.close();
   }
@@ -1002,7 +1017,7 @@ test('form filling: radio, checkbox, combobox, cover letter matching, and daily 
       userDataDir: path.join(tempRoot, 'profile'),
       profile: { workAuthorization: 'Yes', location: 'Jaipur, Rajasthan' },
     });
-    assert.equal(result.status, JOB_STATUS.PAUSED_ON_ISSUE);
+    assert.equal(result.status, JOB_STATUS.READY_TO_SUBMIT);
     assert.match(result.issueNote, /Dry-run filled 3 field\(s\)/);
   } finally {
     await new Promise((resolve) => formServer.close(resolve));

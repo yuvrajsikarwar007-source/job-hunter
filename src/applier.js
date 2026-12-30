@@ -458,9 +458,14 @@ export async function applyToJob(dbApi, jobId, options = {}) {
     throw err;
   }
 
-  if (job.status !== JOB_STATUS.APPROVED && job.status !== JOB_STATUS.READY_TO_RESUME) {
+  const allowedStatuses = new Set([
+    JOB_STATUS.APPROVED,
+    JOB_STATUS.READY_TO_RESUME,
+    JOB_STATUS.READY_TO_SUBMIT,
+  ]);
+  if (!allowedStatuses.has(job.status)) {
     const err = new Error(
-      `Job ${jobId} must be APPROVED or READY_TO_RESUME before applying (current: ${job.status})`
+      `Job ${jobId} must be APPROVED, READY_TO_RESUME, or READY_TO_SUBMIT before applying (current: ${job.status})`
     );
     err.code = 'INVALID_TRANSITION';
     throw err;
@@ -620,11 +625,27 @@ export async function applyToJob(dbApi, jobId, options = {}) {
       const screenshotPath = path.join(screenshotsDir, `job_${job.id}_dryrun.png`);
       await page.screenshot({ path: screenshotPath, fullPage: true });
       const summaryNote = `Dry-run filled ${filledFields.length} field(s)${uploadedResume ? ' + uploaded tailored PDF' : ''} (stopped before Submit).`;
-      return await pauseWithIssue(dbApi, job, {
-        issueNote: summaryNote,
+      const ready = dbApi.transitionJob(job.id, JOB_STATUS.READY_TO_SUBMIT, {
+        issueNote: null,
         screenshotPath,
-        onPause: options.onNotify,
+        note: summaryNote,
       });
+      const notification = dbApi.createNotification({
+        type: 'DRY_RUN_READY',
+        title: `Ready to submit: ${job.title}`,
+        message: `${job.company} — ${summaryNote}`,
+        jobId: job.id,
+      });
+      options.onNotify?.({ job: ready, notification });
+      return {
+        status: ready.status,
+        job: ready,
+        notification,
+        screenshotPath,
+        issueNote: summaryNote,
+        filledFields,
+        uploadedResume,
+      };
     }
 
     const submitBtn = page
@@ -726,7 +747,7 @@ export async function runApprovedQueue(dbApi, options = {}) {
   }
 
   const maxBatch = Math.min(Number(options.limit || dailyLimit), remaining);
-  const runnable = dbApi.listRunnableJobs(maxBatch);
+  const runnable = dbApi.listRunnableJobs(maxBatch, { includeReadyToSubmit: !dryRun });
   const results = [];
 
   for (const job of runnable) {

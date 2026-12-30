@@ -180,6 +180,7 @@
     .badge.APPROVED { color: #86efac; border-color: rgba(34, 197, 94, 0.5); }
     .badge.PAUSED_ON_ISSUE { color: #fcd34d; border-color: rgba(245, 158, 11, 0.6); }
     .badge.READY_TO_RESUME { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.5); }
+    .badge.READY_TO_SUBMIT { color: #67e8f9; border-color: rgba(34, 211, 238, 0.6); }
     .badge.SUBMITTED { color: #4ade80; border-color: rgba(34, 197, 94, 0.6); }
     .badge.SKIPPED { color: #94a3b8; }
     .issue-box {
@@ -213,6 +214,7 @@
       <div class="subtitle">Week 3: Discovery, Tailored PDFs, Approvals &amp; Playwright Dry-Run Runner</div>
     </div>
     <div class="actions">
+      <span id="dailyLimitBadge" class="badge">Today: 0/5</span>
       <span id="telegramBadge" class="badge">Telegram: Checking...</span>
       <button id="settingsBtn">Profile &amp; Resume (DB)</button>
       <button id="qaMemoryBtn">Q&amp;A Memory</button>
@@ -328,6 +330,7 @@
       { key: 'AWAITING_APPROVAL', label: 'Needs Approval' },
       { key: 'PAUSED_ON_ISSUE', label: 'Paused (Needs You)' },
       { key: 'APPROVED', label: 'Approved' },
+      { key: 'READY_TO_SUBMIT', label: 'Ready to Submit' },
       { key: 'READY_TO_RESUME', label: 'Ready to Resume' },
       { key: 'SUBMITTED', label: 'Submitted' },
       { key: 'SKIPPED', label: 'Skipped' },
@@ -449,6 +452,13 @@
             <button class="primary" onclick="applyOne(${job.id}, true)">Dry-Run Apply</button>
             <button class="warn" onclick="pauseJob(${job.id})">Simulate Pause</button>
             <button class="approve" onclick="act(${job.id}, 'submitted')">Mark Submitted</button>
+            <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
+          `;
+        } else if (job.status === 'READY_TO_SUBMIT') {
+          buttons += `
+            <button class="approve" onclick="if(confirm('Submit this application live?')) applyOne(${job.id}, false)">Submit Live</button>
+            <button onclick="applyOne(${job.id}, true)">Re-run Dry-Run</button>
+            <button onclick="act(${job.id}, 'submitted')">Mark Submitted</button>
             <button class="danger" onclick="act(${job.id}, 'skip')">Skip</button>
           `;
         } else if (job.status === 'PAUSED_ON_ISSUE') {
@@ -633,6 +643,21 @@
       }
     };
 
+    async function loadDailyLimit() {
+      try {
+        const health = await api('/api/health');
+        const badge = document.getElementById('dailyLimitBadge');
+        badge.textContent = `Today: ${health.submittedToday}/${health.dailyLimit}`;
+        if (health.submittedToday >= health.dailyLimit) {
+          badge.style.color = '#fca5a5';
+          badge.style.borderColor = 'rgba(239, 68, 68, 0.5)';
+        } else {
+          badge.style.color = '';
+          badge.style.borderColor = '';
+        }
+      } catch {}
+    }
+
     async function loadTelegramStatus() {
       try {
         const data = await api('/api/telegram/status');
@@ -650,13 +675,18 @@
 
     window.applyOne = async (id, dryRun = true) => {
       try {
-        showToast('Running Playwright dry-run filler (stops before Submit)...');
+        showToast(
+          dryRun
+            ? 'Running Playwright dry-run filler (stops before Submit)...'
+            : 'Submitting application live via Playwright...'
+        );
         const { result } = await api(`/api/jobs/${id}/apply`, {
           method: 'POST',
           body: JSON.stringify({ dryRun }),
         });
         showToast(result.issueNote || `Status: ${result.status}`, result.status === 'PAUSED_ON_ISSUE');
         await loadJobs();
+        await loadDailyLimit();
       } catch (err) {
         showToast(err.message, true);
       }
@@ -853,6 +883,7 @@
     });
 
     updateDesktopBtnLabel();
+    loadDailyLimit();
     loadTelegramStatus();
     loadJobs();
     loadNotifications();
